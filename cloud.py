@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Move the feed to and from its private storage.
+
+    cloud.py sources   the page list  -> sources.json
+    cloud.py pull      the saved feed -> feed.json, plus which pictures exist
+    cloud.py push      feed.json and any new pictures -> storage
+
+There is no password or key to keep. GitHub signs a short-lived token saying
+which repo and workflow is running, and the site checks that signature.
+
+This output is public: print counts and status codes, never contents.
+"""
+
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import requests
+
+BASE = Path(__file__).resolve().parent
+SITE = os.environ.get("FEED_SITE", "").rstrip("/")
+AUDIENCE = "lsc-socialfeed"
+FEED, SOURCES, MEDIA = BASE / "feed.json", BASE / "sources.json", BASE / "media"
+STATE = BASE / ".cloud.json"            # what we started from; gitignored
+_token = [None, 0.0]
+
+
+def token():
+    # They last a few minutes, so fetch a new one when this one gets old.
+    if not _token[0] or time.time() - _token[1] > 180:
+        r = requests.get(os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"],
+                         params={"audience": AUDIENCE}, timeout=30,
+                         headers={"Authorization": "Bearer "
+                                  + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+        r.raise_for_status()
+        _token[:] = [r.json()["value"], time.time()]
+    return _token[0]
+
+
+def call(method, path, data=None, headers=None):
+    """One request, retried when the trouble is likely to pass."""
+    last = ""
+    for attempt in range(4):
+        if attempt:
+            time.sleep(3 * attempt)
+        try:
+            r = requests.request(method, f"{SITE}/ingest/{path}", data=data, timeout=60,
+                                 allow_redirects=False,
+                                 headers={"Authorization": "Bearer " + token(),
+                                          "User-Agent": "lsc-socialfeed-collector",
+                                          **(headers or {})})
+        except requests.RequestException as exc:
+            last = type(exc).__name__
+            continue
+        if r.status_code in (200, 404, 412):
+            return r
+        last = f"HTTP {r.status_code}"
+    raise RuntimeError(f"{method} {path.split('/')[0]} failed: {last}")
+
+
+def sources():
+    r = call("GET", "sources.json")
+    if r.status_code == 200:
+        SOURCES.write_bytes(r.content)
+        print("page list: loaded from private storage")
+    else:
+        print("page list: none in storage yet, using the secret")
+
+
+def pull():
+    state = {"feed": "", "sources": False, "media": []}
+    r = call("GET", "feed.json")
+    if r.status_code == 200:
+        FEED.write_bytes(r.content)
+        state["feed"] = r.headers["X-Etag"]
+        print(f"feed: loaded ({len(r.content):,} bytes)")
+    else:
+        print("feed: none in storage yet")
+    state["sources"] = call("GET", "sources.json").status_code == 200
+    state["media"] = call("GET", "media").json()["names"]
+    print(f"pictures: {len(state['media'])} already stored")
+    STATE.write_text(json.dumps(state))
+    return 0 if state["feed"] else 3
+
+
+def push():
+    state = json.loads(STATE.read_text())
+    feed = json.loads(FEED.read_text(encoding="utf-8"))
+    # Pictures first, so the feed never points at one that is not there yet.
+    have, sent = set(state["media"]), 0
+    for name in sorted({Path(i["preview"]).name for i in feed["items"] if i.get("preview")}):
+        if name in have or not (MEDIA / name).is_file():
+            continue
+        call("PUT", f"media/{name}", (MEDIA / name).read_bytes())
+        sent += 1
+    r = call("PUT", "feed.json", FEED.read_bytes(),
+             {"X-Etag": state["feed"]} if state["feed"] else None)
+    if r.status_code == 412:
+        print("another run saved first - merging onto it")
+        return 4
+    if r.status_code != 200:
+        raise RuntimeError(f"feed not saved: HTTP {r.status_code}")
+    print(f"saved: {len(feed['items'])} posts, {sent} new picture(s)")
+    raw = os.environ.get("SOURCES_JSON", "").strip()
+    if not state["sources"] and raw:
+        code = call("PUT", "sources.json", raw.encode("utf-8")).status_code
+        print("page list: copied to private storage" if code == 200 else "page list: not copied")
+    try:
+        print(f"pictures removed: {call('POST', 'prune').json()['removed']}")
+    except (RuntimeError, ValueError, KeyError) as exc:
+        print(f"::warning::cleanup skipped: {type(exc).__name__}")
+    return 0
+
+
+if __name__ == "__main__":
+    if not SITE:
+        sys.exit("FEED_SITE is not set")
+    sys.exit({"sources": sources, "pull": pull, "push": push}[sys.argv[1]]() or 0)

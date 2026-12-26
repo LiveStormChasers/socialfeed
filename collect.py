@@ -45,9 +45,9 @@ import requests
 
 BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "sources.json"
-SOURCES_ENC_PATH = BASE / "sources.enc"
 FEED_PATH = BASE / "feed.json"
 MEDIA_DIR = BASE / "media"
+CLOUD_STATE = BASE / ".cloud.json"     # written by cloud.py pull
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36")
@@ -142,45 +142,6 @@ def src_tag(platform, handle):
                              hashlib.sha256).hexdigest()[:8]
 
 
-def load_encrypted_config():
-    """The watch list, decrypted from sources.enc with FEED_PASSPHRASE.
-
-    sources.enc is committed to the public repo the same way feed.enc is: the
-    ciphertext is public, the account names are not. This is the preferred
-    source because it can be edited in the repo like any other file, whereas a
-    GitHub secret is write-only - nobody, including the repo owner, can read
-    one back, so the list could only ever be replaced wholesale and from
-    memory.
-
-    Returns None - not an error - when the file is absent or unreadable, so the
-    SOURCES_JSON secret still works as a fallback during the changeover and if
-    the passphrase is ever rotated out of step with the file.
-    """
-    if not SOURCES_ENC_PATH.exists():
-        return None
-
-    passphrase = os.environ.get("FEED_PASSPHRASE", "")
-    if not passphrase:
-        log(f"{SOURCES_ENC_PATH.name} is present but FEED_PASSPHRASE is not set.")
-        return None
-
-    try:
-        from encrypt_feed import decrypt
-        blob = json.loads(SOURCES_ENC_PATH.read_text(encoding="utf-8"))
-        cfg = json.loads(decrypt(blob, passphrase).decode("utf-8"))
-    except Exception as exc:
-        log(f"could not decrypt {SOURCES_ENC_PATH.name}: {type(exc).__name__}: {exc}")
-        return None
-
-    if not isinstance(cfg, dict) or "sources" not in cfg:
-        log(f"{SOURCES_ENC_PATH.name} decrypted but has no 'sources' key.")
-        return None
-
-    log(f"watch list loaded from {SOURCES_ENC_PATH.name} "
-        f"({len(cfg.get('sources') or [])} entries)")
-    return cfg
-
-
 def category_map(cfg):
     """(platform, handle) -> category, lower-cased.
 
@@ -203,29 +164,29 @@ def load_config():
 
 
 def read_config():
-    """The watch list: sources.enc first, then the SOURCES_JSON secret.
+    """The page list: the stored copy if cloud.py fetched one, else the secret.
 
-    The repo is public, so the list of accounts never appears in it in the
-    clear. sources.enc holds it encrypted; SOURCES_JSON remains as a fallback,
-    and sources.json as a last resort so a local checkout still runs.
+    The repo is public, so the list never appears in it. SOURCES_JSON is what
+    seeds the storage and what a run falls back to if storage cannot be read.
     """
-    cfg = load_encrypted_config()
-    if cfg is not None:
+    cfg = load_json(CONFIG_PATH, None)
+    if isinstance(cfg, dict) and "sources" in cfg:
         return cfg
 
     raw = os.environ.get("SOURCES_JSON", "").strip()
-    if raw:
-        try:
-            cfg = json.loads(raw)
-        except ValueError as exc:
-            log(f"SOURCES_JSON is set but is not valid JSON: {exc}")
-            return None
-        if not isinstance(cfg, dict) or "sources" not in cfg:
-            log("SOURCES_JSON parsed but has no 'sources' key.")
-            return None
-        log(f"watch list loaded from the secret ({len(cfg.get('sources') or [])} entries)")
-        return cfg
-    return load_json(CONFIG_PATH, None)
+    if not raw:
+        return None
+    try:
+        cfg = json.loads(raw)
+    except ValueError:
+        # Not the exception text: it can quote the list.
+        log("SOURCES_JSON is set but is not valid JSON.")
+        return None
+    if not isinstance(cfg, dict) or "sources" not in cfg:
+        log("SOURCES_JSON parsed but has no 'sources' key.")
+        return None
+    log(f"page list loaded from the secret ({len(cfg.get('sources') or [])} entries)")
+    return cfg
 
 
 def save_part(path, data):
@@ -1308,7 +1269,7 @@ def collect_facebook(handle, label, limit, cfg, session, secrets, budget=None):
 
     log(f"  {src_tag('facebook', handle)}: FAILED - {'; '.join(notes)}")
     return [], {"platform": "facebook", "handle": handle, "label": label, "ok": False,
-                "route": "", "error": "; ".join(notes)[:400], "embed_only": True,
+                "route": "", "error": "; ".join(notes)[:400],
                 "checked": iso(now_utc())}
 
 
@@ -1355,10 +1316,6 @@ def collect_source(src, cfg, session, secrets, budget=None):
     log(f"  {src_tag(platform, handle)}: FAILED — {'; '.join(attempts)}")
     status = {"platform": platform, "handle": handle, "label": label, "ok": False,
               "route": "", "error": "; ".join(attempts)[:400], "checked": iso(now_utc())}
-    # A Facebook page that could not be collected still has one thing left: the
-    # platform's own embed widget. Flag it so the page can render that.
-    if platform == "facebook":
-        status["embed_only"] = True
     return [], status
 
 
@@ -1370,6 +1327,7 @@ def collect_source(src, cfg, session, secrets, budget=None):
 # traced back to the page that posted it. The key is random and travels inside
 # the encrypted feed, so whoever can open the feed can open the pictures.
 MEDIA_KEY = None
+STORED = set()          # pictures already in private storage
 
 
 def use_media_key(previous):
@@ -1391,6 +1349,8 @@ def save_preview(url, session, cfg):
     # Keyed name, so it cannot be matched to an image address either.
     name = hmac.new(MEDIA_KEY, url.encode(), hashlib.sha256).hexdigest()[:20] + ".bin"
     dest = MEDIA_DIR / name
+    if name in STORED:
+        return f"media/{name}"
     if dest.exists() and dest.stat().st_size > 0:
         return f"media/{name}"
 
@@ -1897,6 +1857,25 @@ def retry_starved(status, cfg, session, cap):
     return posts, recovered
 
 
+def remember_last_good(status, previous):
+    """Note when each page last worked.
+
+    Facebook turns away a few pages on almost every run and lets them in on the
+    next. One miss is normal; the page only raises the alarm when a source has
+    not worked for hours, and it needs these times to tell the difference.
+    """
+    before = {src_tag(s.get("platform"), s.get("handle")): s
+              for s in (previous or {}).get("sources", []) if isinstance(s, dict)}
+    for row in status:
+        old = before.get(src_tag(row.get("platform"), row.get("handle")), {})
+        now = row.get("checked") or iso(now_utc())
+        if row.get("ok"):
+            row["last_ok"], row["missing_since"] = now, ""
+        else:
+            row["last_ok"] = old.get("last_ok", "") or (old.get("checked", "") if old.get("ok") else "")
+            row["missing_since"] = old.get("missing_since") or now
+
+
 def merge_parts(args):
     """Second phase: fold every shard's partial result into feed.json."""
     cfg = load_config()
@@ -1936,6 +1915,7 @@ def merge_parts(args):
     # doing it in one place keeps the media folder consistent.
     previous = load_json(FEED_PATH, {}) or {}
     media_key = use_media_key(previous)
+    STORED.update((load_json(CLOUD_STATE, {}) or {}).get("media", []))
     if fresh:
         download_previews(fresh, session, cfg)
 
@@ -1944,6 +1924,7 @@ def merge_parts(args):
     removed = prune_media(items)
 
     status.sort(key=lambda s: (s.get("platform", ""), s.get("handle", "")))
+    remember_last_good(status, previous)
     cats = category_map(cfg)
     for row in status:
         row["tag"] = src_tag(row.get("platform"), row.get("handle"))
@@ -2119,7 +2100,7 @@ def print_summary():
     # By tag, not by name: alphabetical order would itself be a hint.
     for s in sorted(feed.get("sources", []),
                     key=lambda s: src_tag(s.get("platform"), s.get("handle"))):
-        mark = "ok" if s.get("ok") else ("embed only" if s.get("embed_only") else "FAILED")
+        mark = "ok" if s.get("ok") else "missed"
         why = scrub(s.get("route") or s.get("error") or "-")
         why = " ".join(why.split("Call log")[0].split()).replace("|", "/")[:160]
         print(f"| {src_tag(s.get('platform'), s.get('handle'))} | {mark} | {why} |")
