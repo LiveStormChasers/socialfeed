@@ -1,0 +1,381 @@
+name: Collect feed
+
+# Facebook throttles by source IP: after roughly eight page requests from one
+# address it stops refusing and starts answering HTTP 200 with a ~430KB shell
+# that has no posts in it, where a real page is ~950KB-1MB. One job asking for
+# twenty-seven pages therefore only ever got the first few.
+#
+# Every GitHub-hosted job is a fresh VM, so the fix is to stop asking from one
+# address. Nine parallel shards ask for three pages each - well under the
+# threshold, with room for the browser pass on every source - and a merge job
+# folds the results into feed.json. Only the merge job writes feed.json; nine
+# jobs committing the same file would lose posts.
+
+on:
+  workflow_dispatch:
+  # The heartbeat workflow is what actually drives the cadence - GitHub's cron
+  # has never fired for this repo. This stays as a backup in case it starts.
+  schedule:
+    - cron: "*/10 * * * *"
+  push:
+    branches: [main]
+    paths:
+      - "sources.json"
+      - "collect.py"
+      - "index.html"
+
+concurrency:
+  group: collect-feed
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write    # needed to dispatch pages.yml after a successful push
+
+jobs:
+  shard:
+    # Shards only read. Only the merge job may write to the repo.
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      # One shard being blocked must not cancel the others.
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # The whole design rests on these jobs not sharing an address.
+      # Print it so the run itself proves or disproves that, rather than us
+      # assuming it.
+      - name: Show this runner's public IP
+        run: |
+          ip=$(curl -s --max-time 10 https://api.ipify.org || echo "unknown")
+          echo "shard ${{ matrix.shard }} is calling from $ip"
+          echo "- shard ${{ matrix.shard }}: \`$ip\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Decide whether a browser is needed
+        id: caps
+        env:
+          X_COOKIES: ${{ secrets.X_COOKIES }}
+          FB_COOKIES: ${{ secrets.FB_COOKIES }}
+          SOURCES_JSON: ${{ secrets.SOURCES_JSON }}
+          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          # The watch list is encrypted in sources.enc. The SOURCES_JSON secret
+          # and then sources.json remain as fallbacks, so a fork or a local
+          # checkout still works. Same ladder as collect.py's load_config().
+          cfg = None
+          if Path("sources.enc").exists() and os.environ.get("FEED_PASSPHRASE"):
+              try:
+                  from encrypt_feed import decrypt
+                  blob = json.loads(Path("sources.enc").read_text(encoding="utf-8"))
+                  cfg = json.loads(decrypt(blob, os.environ["FEED_PASSPHRASE"]).decode("utf-8"))
+              except Exception as exc:
+                  print(f"could not read sources.enc: {type(exc).__name__}: {exc}")
+          if cfg is None:
+              raw = os.environ.get("SOURCES_JSON", "").strip()
+              cfg = json.loads(raw) if raw else json.load(open("sources.json"))
+          fb = any(s.get("enabled", True) and s.get("platform", "").lower() == "facebook"
+                   for s in cfg.get("sources", []))
+          cookies = bool(os.environ.get("X_COOKIES") or os.environ.get("FB_COOKIES"))
+          need = fb or cookies
+          # Only key=value may go into GITHUB_OUTPUT; anything else fails the step.
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write(f"browser={'true' if need else 'false'}\n")
+          print(f"facebook sources: {fb}, cookie secrets: {cookies}, browser: {need}")
+          PY
+
+      - name: Install the Playwright package
+        if: steps.caps.outputs.browser == 'true'
+        id: pw
+        run: |
+          pip install playwright
+          v=$(python -c "import importlib.metadata as m; print(m.version('playwright'))")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "playwright $v"
+
+      - name: Cache Playwright browser
+        if: steps.caps.outputs.browser == 'true'
+        id: pwcache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          # Keyed on the Playwright version. The old fixed key meant that once a
+          # cache existed it was never rewritten, so a Playwright upgrade
+          # re-downloaded Chromium on every run forever.
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}
+          restore-keys: playwright-${{ runner.os }}-
+
+      - name: Install Chromium
+        if: steps.caps.outputs.browser == 'true'
+        run: |
+          set -u
+
+          # Playwright's dependency installer shells out to `apt-get update`,
+          # which reads EVERY repo configured on the runner image - including
+          # Google's Chrome repo, which this workflow does not use. On
+          # 2026-09-09 that repo served a Packages.gz whose hash did not match
+          # its own Release file, apt exited 100, and all nine shards died
+          # before they ever reached Facebook. Nothing we install comes from a
+          # third-party repo, so take them out of the picture.
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list || true
+
+          # The browser binary comes from Playwright's own CDN, not from apt.
+          # This is the part that genuinely has to work.
+          python -m playwright install chromium
+
+          # System libraries are a best-effort top-up: ubuntu-latest already
+          # ships what Chromium needs, because it ships Chrome. If apt is having
+          # a bad day, warn and carry on - collect.py tries each route per
+          # source, so a missing deep read costs some posts, not the whole run.
+          # Bounded on 2026-11-11: apt stopped answering and this call sat for
+          # ten minutes on every shard before failing anyway, stretching a
+          # 2.5-minute run past the ten-minute heartbeat, so runs queued up and
+          # cancelled one another. The top-up is optional; waiting on it is not
+          # worth ten minutes.
+          if timeout 90 python -m playwright install-deps chromium; then
+            echo "browser dependencies installed"
+          elif [ $? -eq 124 ]; then
+            echo "::warning::apt did not answer within 90s - continuing with the libraries already on the image"
+          else
+            echo "::warning::apt could not install browser dependencies - continuing with the libraries already on the image"
+          fi
+
+          # Say plainly whether the browser actually launches, so the log answers
+          # that question instead of leaving it to be guessed from missing posts.
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          try:
+              with sync_playwright() as pw:
+                  b = pw.chromium.launch()
+                  print("chromium launches OK:", b.version)
+                  b.close()
+          except Exception as exc:
+              print(f"::warning::chromium will not launch ({type(exc).__name__}: {exc}) "
+                    "- this run will be quick-read only")
+          PY
+
+      - name: Collect this shard
+        env:
+          X_COOKIES: ${{ secrets.X_COOKIES }}
+          FB_COOKIES: ${{ secrets.FB_COOKIES }}
+          SOURCES_JSON: ${{ secrets.SOURCES_JSON }}
+          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
+        run: |
+          python collect.py --verbose \
+            --shard ${{ matrix.shard }} --shards 9 \
+            --out "part-${{ matrix.shard }}.enc"
+
+      - name: Hand the catch to the merge job
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: part-${{ matrix.shard }}
+          path: part-${{ matrix.shard }}.enc
+          if-no-files-found: warn
+          retention-days: 1
+
+  merge:
+    needs: shard
+    # Merge whatever came back. Waiting for all nine to succeed would throw
+    # away eight good shards because one was blocked.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      # Since v8 a checksum mismatch on a downloaded artifact fails the step
+      # instead of just warning. That is the right default - a corrupt shard
+      # result should not be merged into the feed - but if this step ever fails
+      # with a digest error, that is what it means, and the fix is to re-run
+      # rather than to loosen the check.
+      - name: Collect the shard results
+        uses: actions/download-artifact@v8
+        with:
+          path: parts
+          pattern: part-*
+          merge-multiple: true
+
+      # The repo holds only the locked feed, so unlock the previous one first -
+      # otherwise the merge has nothing to accumulate onto and the archive
+      # resets to whatever this single run managed to scrape.
+      - name: Unlock the previous feed
+        env:
+          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
+        run: python encrypt_feed.py --unlock
+
+      - name: Merge into the feed
+        env:
+          SOURCES_JSON: ${{ secrets.SOURCES_JSON }}
+          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
+        run: python collect.py --verbose --merge parts
+
+      - name: Lock the feed
+        env:
+          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
+        run: python encrypt_feed.py
+
+      - name: Commit updated feed
+        id: commit
+        env:
+          SOURCES_JSON: ${{ secrets.SOURCES_JSON }}
+          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
+        run: |
+          set -u
+          git config user.name  "feed-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          # Only feed.enc is committed. feed.json is the unlocked copy and is
+          # gitignored - committing it would publish the watch list, which is
+          # the whole thing this design exists to prevent.
+          #
+          # The feed is a generated file, so rebasing this run's version onto
+          # another run's conflicts every single time - and a conflicted file
+          # carries git markers, which makes it invalid. That is what broke the
+          # run where two collections landed 49 seconds apart.
+          #
+          # So do not rebase it. If the push is rejected, discard our copy, take
+          # the one that actually landed, unlock THAT, and fold this run's shard
+          # results into it. merge() dedups by post id, so redoing it is safe
+          # and neither run's posts are lost.
+          for attempt in 1 2 3; do
+            mkdir -p media
+            git add feed.enc media
+            if git diff --staged --quiet; then
+              echo "No new posts - nothing to commit."
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git commit -q -m "Update feed ($(date -u '+%Y-%m-%d %H:%M UTC'))"
+            if git push -q origin "HEAD:${GITHUB_REF_NAME}"; then
+              echo "pushed on attempt ${attempt}"
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "push rejected - another run landed first, re-merging onto it"
+            git fetch -q origin "${GITHUB_REF_NAME}"
+            git reset --hard -q "origin/${GITHUB_REF_NAME}"
+            # parts/ is untracked artifact data, so it survives the reset.
+            # --no-retry: this is a re-merge, not a reason to hit Facebook again.
+            python encrypt_feed.py --unlock
+            python collect.py --verbose --merge parts --no-retry
+            python encrypt_feed.py
+          done
+          echo "could not push after 3 attempts - the next run will pick this up"
+          exit 1
+
+      # A push made with GITHUB_TOKEN does not trigger other workflows, so the
+      # Deploy Pages workflow never hears about a new feed on its own - the site
+      # sat three days stale before this was noticed. workflow_dispatch is the
+      # documented exception to that rule, which is also how the heartbeat
+      # drives this workflow. Ask for the deploy explicitly.
+      - name: Publish the updated feed
+        if: steps.commit.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub answered this with a 500 once on 2026-11-08. The next cycle
+          # published fine, so the only lasting effect was a failure email for
+          # a problem that had already fixed itself. Retry before shouting.
+          published=false
+          for attempt in 1 2 3; do
+            if gh workflow run pages.yml --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF_NAME}"; then
+              published=true; break
+            fi
+            echo "dispatch attempt ${attempt} failed - retrying in 10s"
+            sleep 10
+          done
+          if [ "$published" != true ]; then
+            echo "::error::could not dispatch pages.yml after 3 attempts"
+            exit 1
+          fi
+          echo "asked Deploy Pages to publish the new feed"
+
+      # The publishing half of this system has failed silently twice. Once the
+      # Pages deployments collided and the site sat 49 minutes behind; once a
+      # workflow we own could not be triggered by a feed-bot push at all and the
+      # site sat THREE DAYS behind. Both times collection looked perfect in this
+      # tab, and both times a person had to notice the page was stale.
+      #
+      # So stop trusting that publishing worked. Fetch what the public site is
+      # actually serving, unlock it, and read its timestamp. This runs last and
+      # never blocks the collection above it - by design it reports on the
+      # PREVIOUS cycle, because this cycle's deploy is still in flight.
+      #
+      # A failure here is the alarm: it turns the run red and sends the usual
+      # failure email, which is the only thing that would have caught either
+      # outage without a person looking.
+      - name: Check the published site is not stale
+        if: always()
+        env:
+          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
+          SITE_URL: https://livestormchasers.github.io/socialfeed/feed.enc
+        run: |
+          python - <<'PY'
+          import base64, json, os, urllib.request
+          from datetime import datetime, timezone
+          from cryptography.hazmat.primitives import hashes
+          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+          # Generous: one cycle is 10 minutes and this runs before our own
+          # deploy lands, so only a genuine stall trips it.
+          LIMIT_MIN = 45
+
+          try:
+              raw = urllib.request.urlopen(os.environ["SITE_URL"], timeout=30).read()
+              blob = json.loads(raw)
+              d = base64.b64decode
+              kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
+                               salt=d(blob["salt"]), iterations=int(blob["iter"]))
+              key = kdf.derive(os.environ["FEED_PASSPHRASE"].encode())
+              feed = json.loads(AESGCM(key).decrypt(d(blob["iv"]), d(blob["ct"]), None))
+          except Exception as exc:
+              # Never fail the run over a transient fetch problem.
+              print(f"::warning::could not read the published feed: {type(exc).__name__}: {exc}")
+              raise SystemExit(0)
+
+          gen = datetime.fromisoformat(feed["generated"].replace("Z", "+00:00"))
+          age = (datetime.now(timezone.utc) - gen).total_seconds() / 60
+          print(f"published site: {feed.get('count')} posts, {age:.0f} minutes old")
+
+          if age > LIMIT_MIN:
+              print(f"::error::The published site is {age:.0f} minutes behind the "
+                    "collector. Collection is working but the feed is not reaching "
+                    "the page - check the Deploy Pages workflow.")
+              raise SystemExit(1)
+          PY
+
+      # This page is public. collect.py strips names and links before printing.
+      - name: Summary
+        if: always()
+        env:
+          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
+        run: |
+          echo "### Feed status" >> "$GITHUB_STEP_SUMMARY"
+          python collect.py --summary >> "$GITHUB_STEP_SUMMARY"
