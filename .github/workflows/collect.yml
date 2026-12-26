@@ -8,8 +8,12 @@ name: Collect feed
 # Every GitHub-hosted job is a fresh VM, so the fix is to stop asking from one
 # address. Nine parallel shards ask for three pages each - well under the
 # threshold, with room for the browser pass on every source - and a merge job
-# folds the results into feed.json. Only the merge job writes feed.json; nine
-# jobs committing the same file would lose posts.
+# folds the results into feed.json.
+#
+# Nothing collected is ever put in this repo. cloud.py keeps the page list, the
+# posts and the pictures in private storage behind the site's own sign-in, and
+# proves who it is with GitHub's signed token (id-token below), so there is no
+# storage password to leak.
 
 on:
   workflow_dispatch:
@@ -20,23 +24,22 @@ on:
   push:
     branches: [main]
     paths:
-      - "sources.json"
       - "collect.py"
-      - "index.html"
+      - "cloud.py"
 
 concurrency:
   group: collect-feed
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  actions: write    # needed to dispatch pages.yml after a successful push
+  contents: read
+  id-token: write   # lets cloud.py prove which workflow is calling
+
+env:
+  FEED_SITE: https://socialmediafeed.livestormchasers.net
 
 jobs:
   shard:
-    # Shards only read. Only the merge job may write to the repo.
-    permissions:
-      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -65,31 +68,22 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # Falls back to the SOURCES_JSON secret if storage cannot be reached.
+      - name: Get the page list
+        continue-on-error: true
+        run: python cloud.py sources
+
       - name: Decide whether a browser is needed
         id: caps
         env:
           X_COOKIES: ${{ secrets.X_COOKIES }}
           FB_COOKIES: ${{ secrets.FB_COOKIES }}
           SOURCES_JSON: ${{ secrets.SOURCES_JSON }}
-          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
         run: |
           python - <<'PY'
-          import json, os
-          from pathlib import Path
-          # The watch list is encrypted in sources.enc. The SOURCES_JSON secret
-          # and then sources.json remain as fallbacks, so a fork or a local
-          # checkout still works. Same ladder as collect.py's load_config().
-          cfg = None
-          if Path("sources.enc").exists() and os.environ.get("FEED_PASSPHRASE"):
-              try:
-                  from encrypt_feed import decrypt
-                  blob = json.loads(Path("sources.enc").read_text(encoding="utf-8"))
-                  cfg = json.loads(decrypt(blob, os.environ["FEED_PASSPHRASE"]).decode("utf-8"))
-              except Exception as exc:
-                  print(f"could not read sources.enc: {type(exc).__name__}: {exc}")
-          if cfg is None:
-              raw = os.environ.get("SOURCES_JSON", "").strip()
-              cfg = json.loads(raw) if raw else json.load(open("sources.json"))
+          import os
+          from collect import load_config
+          cfg = load_config() or {}
           fb = any(s.get("enabled", True) and s.get("platform", "").lower() == "facebook"
                    for s in cfg.get("sources", []))
           cookies = bool(os.environ.get("X_COOKIES") or os.environ.get("FB_COOKIES"))
@@ -221,155 +215,36 @@ jobs:
           pattern: part-*
           merge-multiple: true
 
-      # The repo holds only the locked feed, so unlock the previous one first -
-      # otherwise the merge has nothing to accumulate onto and the archive
-      # resets to whatever this single run managed to scrape.
-      - name: Unlock the previous feed
-        env:
-          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
-        run: python encrypt_feed.py --unlock
-
+      # Load the saved feed, fold this run's posts in, save it back. If another
+      # run saved in between, storage refuses ours (exit 4): start again from
+      # the newer copy. merge() dedups by post id, so redoing it is safe.
       - name: Merge into the feed
-        env:
-          SOURCES_JSON: ${{ secrets.SOURCES_JSON }}
-          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
-        run: python collect.py --verbose --merge parts
-
-      - name: Lock the feed
-        env:
-          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
-        run: python encrypt_feed.py
-
-      - name: Commit updated feed
-        id: commit
         env:
           SOURCES_JSON: ${{ secrets.SOURCES_JSON }}
           FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
         run: |
           set -u
-          git config user.name  "feed-bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          # Only feed.enc is committed. feed.json is the unlocked copy and is
-          # gitignored - committing it would publish the watch list, which is
-          # the whole thing this design exists to prevent.
-          #
-          # The feed is a generated file, so rebasing this run's version onto
-          # another run's conflicts every single time - and a conflicted file
-          # carries git markers, which makes it invalid. That is what broke the
-          # run where two collections landed 49 seconds apart.
-          #
-          # So do not rebase it. If the push is rejected, discard our copy, take
-          # the one that actually landed, unlock THAT, and fold this run's shard
-          # results into it. merge() dedups by post id, so redoing it is safe
-          # and neither run's posts are lost.
+          python cloud.py sources || echo "::warning::page list not read from storage - using the secret"
+          retry=""
           for attempt in 1 2 3; do
-            mkdir -p media
-            git add feed.enc media
-            if git diff --staged --quiet; then
-              echo "No new posts - nothing to commit."
-              echo "pushed=false" >> "$GITHUB_OUTPUT"
-              exit 0
+            rm -f feed.json
+            code=0; python cloud.py pull || code=$?
+            # 3 = nothing saved yet, which is only true the very first time.
+            # Anything else must stop here: carrying on without the saved feed
+            # would replace every post with just this run's.
+            if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then exit 1; fi
+            # Moving day only: carry over the posts the old locked feed held.
+            if [ "$code" -eq 3 ] && [ -f feed.enc ]; then
+              python encrypt_feed.py --unlock || echo "old feed not carried over"
             fi
-            git commit -q -m "Update feed ($(date -u '+%Y-%m-%d %H:%M UTC'))"
-            if git push -q origin "HEAD:${GITHUB_REF_NAME}"; then
-              echo "pushed on attempt ${attempt}"
-              echo "pushed=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "push rejected - another run landed first, re-merging onto it"
-            git fetch -q origin "${GITHUB_REF_NAME}"
-            git reset --hard -q "origin/${GITHUB_REF_NAME}"
-            # parts/ is untracked artifact data, so it survives the reset.
-            # --no-retry: this is a re-merge, not a reason to hit Facebook again.
-            python encrypt_feed.py --unlock
-            python collect.py --verbose --merge parts --no-retry
-            python encrypt_feed.py
+            python collect.py --verbose --merge parts $retry || exit 1
+            code=0; python cloud.py push || code=$?
+            if [ "$code" -eq 0 ]; then exit 0; fi
+            if [ "$code" -ne 4 ]; then exit 1; fi
+            retry="--no-retry"
           done
-          echo "could not push after 3 attempts - the next run will pick this up"
+          echo "::error::could not save after 3 attempts - the next run will pick this up"
           exit 1
-
-      # A push made with GITHUB_TOKEN does not trigger other workflows, so the
-      # Deploy Pages workflow never hears about a new feed on its own - the site
-      # sat three days stale before this was noticed. workflow_dispatch is the
-      # documented exception to that rule, which is also how the heartbeat
-      # drives this workflow. Ask for the deploy explicitly.
-      - name: Publish the updated feed
-        if: steps.commit.outputs.pushed == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # GitHub answered this with a 500 once on 2026-11-08. The next cycle
-          # published fine, so the only lasting effect was a failure email for
-          # a problem that had already fixed itself. Retry before shouting.
-          published=false
-          for attempt in 1 2 3; do
-            if gh workflow run pages.yml --repo "${GITHUB_REPOSITORY}" --ref "${GITHUB_REF_NAME}"; then
-              published=true; break
-            fi
-            echo "dispatch attempt ${attempt} failed - retrying in 10s"
-            sleep 10
-          done
-          if [ "$published" != true ]; then
-            echo "::error::could not dispatch pages.yml after 3 attempts"
-            exit 1
-          fi
-          echo "asked Deploy Pages to publish the new feed"
-
-      # The publishing half of this system has failed silently twice. Once the
-      # Pages deployments collided and the site sat 49 minutes behind; once a
-      # workflow we own could not be triggered by a feed-bot push at all and the
-      # site sat THREE DAYS behind. Both times collection looked perfect in this
-      # tab, and both times a person had to notice the page was stale.
-      #
-      # So stop trusting that publishing worked. Fetch what the public site is
-      # actually serving, unlock it, and read its timestamp. This runs last and
-      # never blocks the collection above it - by design it reports on the
-      # PREVIOUS cycle, because this cycle's deploy is still in flight.
-      #
-      # A failure here is the alarm: it turns the run red and sends the usual
-      # failure email, which is the only thing that would have caught either
-      # outage without a person looking.
-      - name: Check the published site is not stale
-        if: always()
-        env:
-          FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
-          SITE_URL: https://livestormchasers.github.io/socialfeed/feed.enc
-        run: |
-          python - <<'PY'
-          import base64, json, os, urllib.request
-          from datetime import datetime, timezone
-          from cryptography.hazmat.primitives import hashes
-          from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-          from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
-
-          # Generous: one cycle is 10 minutes and this runs before our own
-          # deploy lands, so only a genuine stall trips it.
-          LIMIT_MIN = 45
-
-          try:
-              raw = urllib.request.urlopen(os.environ["SITE_URL"], timeout=30).read()
-              blob = json.loads(raw)
-              d = base64.b64decode
-              kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32,
-                               salt=d(blob["salt"]), iterations=int(blob["iter"]))
-              key = kdf.derive(os.environ["FEED_PASSPHRASE"].encode())
-              feed = json.loads(AESGCM(key).decrypt(d(blob["iv"]), d(blob["ct"]), None))
-          except Exception as exc:
-              # Never fail the run over a transient fetch problem.
-              print(f"::warning::could not read the published feed: {type(exc).__name__}: {exc}")
-              raise SystemExit(0)
-
-          gen = datetime.fromisoformat(feed["generated"].replace("Z", "+00:00"))
-          age = (datetime.now(timezone.utc) - gen).total_seconds() / 60
-          print(f"published site: {feed.get('count')} posts, {age:.0f} minutes old")
-
-          if age > LIMIT_MIN:
-              print(f"::error::The published site is {age:.0f} minutes behind the "
-                    "collector. Collection is working but the feed is not reaching "
-                    "the page - check the Deploy Pages workflow.")
-              raise SystemExit(1)
-          PY
 
       # This page is public. collect.py strips names and links before printing.
       - name: Summary
