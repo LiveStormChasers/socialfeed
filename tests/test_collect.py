@@ -354,7 +354,7 @@ try:
     C.fetch_with_browser = dead_browser
     calls.clear()
     got4, st4 = C.collect_facebook("Nope", "Nope", 8, cfg, EmptySession(), {})
-    check("total failure falls back to embed", got4 == [] and st4["embed_only"] is True)
+    check("total failure is reported as a miss", got4 == [] and st4["ok"] is False)
     check("failure records every route it tried",
           "public html" in st4["error"] and "logged-out browser" in st4["error"], st4["error"])
 finally:
@@ -369,7 +369,7 @@ posts_, st = C.collect_source({"platform": "facebook", "handle": "page", "label"
                               cfg, DeadSession(), {})
 check("Facebook tries logged-out routes with no cookies present",
       "public html" in st["error"] and "logged-out browser" in st["error"], st["error"])
-check("Facebook falls back to embed only after its routes fail", st.get("embed_only") is True)
+check("Facebook is a miss after its routes fail", st.get("ok") is False)
 
 fbs2 = FBSession()
 posts_, st = C.collect_source({"platform": "facebook", "handle": "LiveStormChasers",
@@ -379,7 +379,7 @@ check("working Facebook page collects without any cookies",
 check("collected Facebook post carries its text", posts_ and "Palo Pinto" in posts_[0]["text"])
 check("successful Facebook source reports what each route contributed",
       "public html: +1" in st["route"], st["route"])
-check("successful Facebook source is not marked embed_only", "embed_only" not in st)
+check("successful Facebook source is ok", st.get("ok") is True)
 check("cheapest route wins — no browser was launched", len(fbs2.calls) == 1)
 
 posts_, st = C.collect_source({"platform": "tiktok", "handle": "x", "label": "x"}, cfg, DeadSession(), {})
@@ -451,7 +451,7 @@ sample = {"generated": C.iso(C.now_utc()), "count": len(items2),
                "checked": C.iso(C.now_utc())},
               {"platform": "facebook", "handle": "LiveStormChasers", "label": "Live Storm Chasers",
                "ok": False, "route": "", "error": "no FB_COOKIES secret — using embed fallback",
-               "embed_only": True, "checked": C.iso(C.now_utc())}],
+               "checked": C.iso(C.now_utc())}],
           "items": items2}
 (BASE / "tests" / "sample_feed.json").write_text(json.dumps(sample, indent=1), encoding="utf-8")
 check("sample feed is valid JSON",
@@ -1132,6 +1132,22 @@ finally:
 
 check("default budget lets a lone call through",
       C.collect_facebook("solo", "solo", 8, cfg, OneSession(), {})[1]["ok"] is True)
+
+# ---- last-good memory ----
+_prev = {"sources": [
+    {"platform": "facebook", "handle": "a", "ok": True, "checked": "T1", "last_ok": "T1"},
+    {"platform": "facebook", "handle": "b", "ok": False, "checked": "T1", "last_ok": "T0", "missing_since": "T0b"},
+    {"platform": "facebook", "handle": "old", "ok": True, "checked": "T1"}]}
+_st = [{"platform": "facebook", "handle": h, "ok": ok, "checked": "T2"}
+       for h, ok in (("a", False), ("b", False), ("old", False), ("new", False))]
+C.remember_last_good(_st, _prev)
+check("a miss keeps the last good time", _st[0]["last_ok"] == "T1" and _st[0]["missing_since"] == "T2")
+check("a second miss keeps when it started", _st[1]["last_ok"] == "T0" and _st[1]["missing_since"] == "T0b")
+check("older feeds without the field still work", _st[2]["last_ok"] == "T1")
+check("a page never seen has no last good time", _st[3]["last_ok"] == "")
+_st[1]["ok"] = True
+C.remember_last_good(_st, _prev)
+check("recovering clears the miss", _st[1]["last_ok"] == "T2" and _st[1]["missing_since"] == "")
 
 print("\n" + ("FAILED: " + ", ".join(fails) if fails else "All checks passed."))
 sys.exit(1 if fails else 0)
