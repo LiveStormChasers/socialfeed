@@ -896,7 +896,20 @@ def fetch_fb_post_page(url, handle, label, limit, session):
     owner = next((v.get("owner") for k, v in found.items()
                   if k == want or (v.get("url") and post_link(v["url"]) == want)), None)
     if not owner:
-        raise RuntimeError("post page did not hold the post asked for")
+        # Facebook mints a new link code on some views, so the post is there
+        # under another one. The page's name in the address does not change.
+        def page_of(u):
+            parts = urlsplit(u or "")
+            first = parts.path.strip("/").split("/")[0].lower()
+            if first in ("permalink.php", "story.php"):
+                m = re.search(r"(?:^|&)id=(\d+)", parts.query)
+                return m.group(1) if m else ""
+            return "" if first in ("reel", "watch", "share", "") else first
+        page = page_of(url)
+        owner = next((v.get("owner") for v in found.values()
+                      if page and v.get("owner") and page_of(v.get("url")) == page), None)
+    if not owner:
+        raise RuntimeError(f"post page held no post of this page's ({len(found)} seen)")
     posts = [normalise_fb_post(k, v, handle, label) for k, v in found.items()
              if v.get("owner") == owner and v.get("created")]
     posts = [p for p in posts if p["text"] or p["images"] or p["has_video"]]
