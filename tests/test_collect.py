@@ -380,7 +380,7 @@ check("collected Facebook post carries its text", posts_ and "Palo Pinto" in pos
 check("successful Facebook source reports what each route contributed",
       "public html: +1" in st["route"], st["route"])
 check("successful Facebook source is ok", st.get("ok") is True)
-check("cheapest route wins — no browser was launched", len(fbs2.calls) == 1)
+check("one look at the page and one at its newest post", len(fbs2.calls) == 2, str(len(fbs2.calls)))
 
 posts_, st = C.collect_source({"platform": "tiktok", "handle": "x", "label": "x"}, cfg, DeadSession(), {})
 check("unknown platform reported clearly", "unknown platform" in st["error"])
@@ -401,6 +401,7 @@ from PIL import Image  # noqa: E402
 import io as _io  # noqa: E402
 
 big = Image.new("RGB", (2400, 1350), (30, 90, 140))
+big.paste((200, 60, 20), (0, 0, 1200, 700))     # one flat colour would be dropped as a background
 buf = _io.BytesIO(); big.save(buf, "PNG")
 
 
@@ -1148,6 +1149,95 @@ check("a page never seen has no last good time", _st[3]["last_ok"] == "")
 _st[1]["ok"] = True
 C.remember_last_good(_st, _prev)
 check("recovering clears the miss", _st[1]["last_ok"] == "T2" and _st[1]["missing_since"] == "")
+
+# ---- shares and reactions ----
+def _story(pid, text, fb, extra=None):
+    return {"__typename": "Story", "post_id": pid, "message": {"text": text},
+            "wwwURL": f"https://www.facebook.com/x/posts/pfbid{pid}", "attachments": [],
+            "comet_sections": {"feedback": {"story": {"post_id": pid, "story_ufi_container": {"story": {
+                "feedback_context": {
+                    "interesting_top_level_comments": [{"comment": {"feedback": {"reaction_count": {"count": 999}}}}],
+                    "feedback_target_with_context": {"comet_ufi_summary_and_actions_renderer": {"feedback": fb}}}}}}}}}
+_fb = {"reaction_count": {"count": 43}, "share_count": {"count": 6}, "video_view_count": None,
+       "top_reactions": {"edges": [{"reaction_count": 31}]},
+       "comment_rendering_instance": {"comments": {"total_count": 1}}}
+_long = "A long enough body of text to be matched on its words alone, honestly."
+_f = C.harvest_fb_posts({"a": [_story("1000001", _long, _fb), _story("1000002", "two", {"share_count": {"count": 0}}),
+                              _story("1000003", "three", {})]})
+check("the post's own numbers are read, not a comment's",
+      _f["1000001"]["counts"] == {"reactions": 43, "shares": 6, "comments": 1}, str(_f["1000001"].get("counts")))
+check("a real zero is kept and a missing number stays missing", _f["1000002"]["counts"] == {"shares": 0})
+check("no numbers means no counts", "counts" not in _f["1000003"])
+check("counts reach the finished post with a time",
+      C.normalise_fb_post("1000001", _f["1000001"], "x", "X")["counts"]["at"] != "")
+_p = C.match_counts([{"url": "https://www.facebook.com/x/posts/pfbid1000002", "text": "two"},
+                     {"url": "", "text": _long[:55] + "..."}, {"url": "", "text": "three"}], _f)
+check("screen posts get numbers by link", _p[0]["counts"]["shares"] == 0)
+check("screen posts get numbers by long text", _p[1]["counts"]["shares"] == 6)
+check("a short text is never guessed", "counts" not in _p[2])
+_w = {"counts": {"shares": 9, "at": "2026-01-01T00:10:00Z"}}
+C.keep_counts(_w, {"counts": {"shares": 5, "at": "2026-01-01T00:00:00Z"}})
+check("older numbers never replace newer", _w["counts"]["shares"] == 9)
+_o = dict(a_post("num", "n"), counts={"shares": 5, "at": "2026-01-01T00:00:00Z"})
+_m, _ = C.merge([_o], [a_post("num", "n")], {})
+check("a run without numbers keeps the last ones", _m[0]["counts"]["shares"] == 5)
+_m, _ = C.merge([_o], [dict(a_post("num", "n"), counts={"shares": 8, "at": "2026-01-02T00:00:00Z"})], {})
+check("a run with numbers updates them", _m[0]["counts"]["shares"] == 8)
+
+# ---- hidden screen-reader lines ----
+_junk = ("Accounts with a verified badge have been authenticated and can be Meta Verified subscribers or notable persons or brands.\n"
+         "48m, 48 minutes ago, view post\nSaturday, December 26, 2026 at 6:10 PM\nWe hit a milestone\nThank you\n1.1K")
+check("hidden lines and the trailing total go", C.clean_body(_junk) == "We hit a milestone\nThank you", C.clean_body(_junk))
+_real = "Town hall\nSaturday, December 26, 2026 at 6:10 PM\n500"
+check("a date or number someone wrote stays", C.clean_body(_real) == _real)
+_bg = "https://scontent.fbcdn.net/v/t39.10873-6/1_2_3_n.jpg"
+_m, _ = C.merge([dict(a_post("j1", "n"), text=_junk, images=[_bg], preview="media/x.bin")], [], {})
+check("a stored text post loses its blank background", _m[0]["preview"] == "" and _m[0]["images"] == [])
+_m, _ = C.merge([dict(a_post("j2", "n"), text=_junk, images=["https://scontent.fbcdn.net/v/t39.30808-6/1_2_3_n.jpg"], preview="media/x.bin")], [], {})
+check("a real photo stays", _m[0]["preview"] == "media/x.bin")
+import io as _io
+from PIL import Image as _I
+class _S:
+    def __init__(s, im): b = _io.BytesIO(); im.save(b, "JPEG"); s.b = b.getvalue()
+    def get(s, *a, **k): return types.SimpleNamespace(ok=True, content=s.b)
+_md, C.MEDIA_DIR = C.MEDIA_DIR, Path(tempfile.mkdtemp()); C.use_media_key({})
+check("a flat colour is not kept as a picture", C.save_preview("https://a/1", _S(_I.new("RGB", (504, 350), (28, 28, 29))), {}) == "")
+_g = _I.linear_gradient("L").convert("RGB")
+check("a real picture is kept", C.save_preview("https://a/2", _S(_g), {}).endswith(".bin"))
+C.MEDIA_DIR = _md
+
+# ---- one post's page brings the last ten ----
+def _pg(stories): return "<script>" + json.dumps({"pad": "x" * 90, "e": stories}) + "</script><script>{\"junk\": 1}</script>"
+def _own(st, who, created=1798329600):
+    st["actors"] = [{"id": who}]; st["creation_time"] = created; return st
+_mine = [_own(_story(f"200000{i}", f"post {i}", {"share_count": {"count": i}}), "77", 1798329600 + i) for i in range(5)]
+_mine[1]["attached_story"] = _own(_story("3000001", "someone else's", {"share_count": {"count": 9}}), "88")
+class _Pg:
+    def __init__(s, body): s.body, s.asked = body, []
+    def get(s, u, **k): s.asked.append(u); return types.SimpleNamespace(ok=True, status_code=200, text=s.body, content=s.body.encode())
+_s = _Pg(_pg(_mine))
+_u = "https://www.facebook.com/x/posts/pfbid2000004"
+_got = C.fetch_fb_post_page(_u, "x", "X", 10, _s)
+check("every recent post comes back newest first with its own numbers",
+      [p["counts"]["shares"] for p in _got] == [4, 3, 2, 1, 0], str([p.get("counts") for p in _got]))
+check("a post it shared is not taken as its own", all("someone" not in p["text"] for p in _got))
+check("a new link code for the same post still works",
+      len(C.fetch_fb_post_page("https://www.facebook.com/x/posts/pfbid9999999", "x", "X", 10, _s)) == 5)
+try:
+    C.fetch_fb_post_page("https://www.facebook.com/other/posts/pfbid9999999", "x", "X", 10, _s); _ok = False
+except RuntimeError: _ok = True
+check("a page without the post asked for is refused", _ok)
+check("a number-named page's post opens in the plain form",
+      C.open_post_url([{"url": "https://www.facebook.com/permalink.php?story_fbid=pfbid0AbC123xyz&id=615000"}], "z")
+      == "https://www.facebook.com/615000/posts/pfbid0AbC123xyz")
+check("a reel is not opened", C.open_post_url([{"url": "https://www.facebook.com/reel/123456789/"}], "nobody") == "")
+_rp, C.RECENT_PATH = C.RECENT_PATH, Path(tempfile.mkdtemp()) / "r.json"
+C.RECENT_PATH.write_text(json.dumps({"somebody": _u}))
+check("the last ordinary post stands in for a reel", C.open_post_url([{"url": "https://www.facebook.com/reel/123456789/"}], "Somebody") == _u)
+_b = C.fetch_with_browser; C.fetch_with_browser = lambda *a, **k: (_ for _ in ()).throw(AssertionError("browser ran"))
+_posts, _st = C.collect_facebook("somebody", "X", 10, {}, _s, {}, {"browser": 3, "walls": 0, "eligible": None})
+C.fetch_with_browser = _b; C.RECENT_PATH = _rp
+check("with the post page read, no browser is needed", _st["ok"] and len(_posts) == 5 and "browser" not in _st["route"], _st["route"])
 
 print("\n" + ("FAILED: " + ", ".join(fails) if fails else "All checks passed."))
 sys.exit(1 if fails else 0)
