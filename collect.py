@@ -633,6 +633,45 @@ def fragment_key(node):
     return decode_story_id(node.get("id"))
 
 
+def whole(v):
+    """A count, whichever of Facebook's shapes it came in. None = not given."""
+    if isinstance(v, dict):
+        v = v.get("count", v.get("total_count"))
+    if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+        return None
+    return v
+
+
+def post_counts(node):
+    """Reactions, shares and comments under a post, or {} if not shown.
+
+    They all sit in one summary block. Read only that block: comments carry
+    reaction counts of their own, and picking those up would put a comment's
+    number on the post. A number Facebook left out stays out - never a zero.
+    """
+    for n in walk_json(node):
+        ufi = n.get("comet_ufi_summary_and_actions_renderer") if isinstance(n, dict) else None
+        fb = ufi.get("feedback") if isinstance(ufi, dict) else None
+        if not isinstance(fb, dict):
+            continue
+        said = fb.get("comment_rendering_instance")
+        got = {"reactions": whole(fb.get("reaction_count")),
+               "shares": whole(fb.get("share_count")),
+               "comments": whole(said.get("comments")) if isinstance(said, dict) else None,
+               "views": whole(fb.get("video_view_count"))}
+        got = {k: v for k, v in got.items() if v is not None}
+        if got:
+            return got
+    return {}
+
+
+def keep_counts(winner, loser):
+    """When two records turn out to be one post, keep the newer numbers."""
+    a, b = winner.get("counts") or {}, loser.get("counts") or {}
+    if b and b.get("at", "") > a.get("at", ""):
+        winner["counts"] = b
+
+
 def fragment_payload(node):
     """The useful bits this fragment carries, if any."""
     out = {}
@@ -660,6 +699,9 @@ def fragment_payload(node):
             out["images"] = imgs
         if vids:
             out["videos"] = vids
+        counts = post_counts(node)
+        if counts:
+            out["counts"] = counts
 
     return out
 
@@ -686,7 +728,7 @@ def harvest_fb_posts(node, found=None):
         if not part:
             continue
         slot = found.setdefault(key, {})
-        for field in ("text", "created", "url"):
+        for field in ("text", "created", "url", "counts"):
             if field in part and field not in slot:
                 slot[field] = part[field]
         for field in ("images", "videos"):
@@ -751,7 +793,7 @@ def normalise_fb_post(key, slot, handle, label):
     identity = (url if (url and facebook_post_number(url))
                 else f"https://www.facebook.com/{handle}/posts/{key}")
 
-    return {
+    post = {
         "id": post_id(identity, text, "facebook", handle, images),
         "platform": "facebook",
         "source": label,
@@ -766,6 +808,33 @@ def normalise_fb_post(key, slot, handle, label):
         "video_url": videos[0] if videos else "",
         "repost": False,
     }
+    if slot.get("counts"):
+        post["counts"] = {**slot["counts"], "at": iso(now_utc())}
+    return post
+
+
+def match_counts(posts, found):
+    """Put the numbers from the page's data onto posts read off the screen.
+
+    The two describe the same page view, so the link is the same in both. Text
+    is the fallback, and only when it is long enough to mean something.
+    """
+    def link(url):
+        # The post's own code is the same whichever address form carries it.
+        m = re.search(r"pfbid\w{6,}", url)
+        return m.group(0) if m else facebook_post_number(url) or canonical_url(url)
+
+    slots = [v for v in found.values() if v.get("counts")]
+    by_url = {link(v["url"]): v for v in slots if v.get("url")}
+    for p in posts:
+        slot = by_url.get(link(p["url"])) if p.get("url") else None
+        body = dedup_text(p.get("text"))
+        if slot is None and len(body) >= PREFIX_MIN:
+            hits = [v for v in slots if dedup_text(v.get("text")).startswith(body)]
+            slot = hits[0] if len(hits) == 1 else None
+        if slot:
+            p["counts"] = {**slot["counts"], "at": iso(now_utc())}
+    return posts
 
 
 def fetch_fb_public_html(handle, label, limit, session):
@@ -1071,6 +1140,12 @@ def fetch_with_browser(platform, handle, label, limit, cookies, cfg):
         if cookies:
             ctx.add_cookies(cookies)
         page = ctx.new_page()
+        # Posts loaded by scrolling bring their share counts in these replies,
+        # not in the rendered page. Read them afterwards, not in the callback.
+        replies = []
+        if platform == "facebook":
+            page.on("response", lambda r: replies.append(r)
+                    if "/api/graphql" in r.url and len(replies) < 60 else None)
         page.goto(url, wait_until="domcontentloaded", timeout=45000)
         page.wait_for_timeout(3000)
 
@@ -1146,6 +1221,21 @@ def fetch_with_browser(platform, handle, label, limit, cookies, cfg):
         else:
             raw = result or []
             vlog(f"extractor returned {len(raw)} post(s) from {seen_before} node(s)")
+        found = {}
+        if platform == "facebook":
+            # The numbers are an extra. Nothing here may cost us the posts.
+            try:
+                for payload in script_payloads(page.content()):
+                    harvest_fb_posts(payload, found)
+            except Exception as exc:
+                vlog(f"no counts from the page: {type(exc).__name__}")
+            for r in replies:
+                try:
+                    for line in r.text().splitlines():
+                        if line.startswith("{"):
+                            harvest_fb_posts(json.loads(line), found)
+                except Exception:
+                    continue
         ctx.close()
         browser.close()
 
@@ -1165,7 +1255,7 @@ def fetch_with_browser(platform, handle, label, limit, cookies, cfg):
             "video_url": next((v for v in vids if v), ""),
             "repost": bool(item.get("repost")),
         })
-    return posts
+    return match_counts(posts, found)
 
 
 # --------------------------------------------------------------------------
@@ -1433,6 +1523,7 @@ def collapse_twins(items):
         seen = [x.get("first_seen") for x in (winner, loser) if x.get("first_seen")]
         if seen:
             winner["first_seen"] = min(seen)
+        keep_counts(winner, loser)
         if not winner.get("preview") and loser.get("preview"):
             winner["preview"] = loser["preview"]
         best[key] = winner
@@ -1521,6 +1612,7 @@ def collapse_by_post_number(items):
         seen = [x.get("first_seen") for x in (winner, loser) if x.get("first_seen")]
         if seen:
             winner["first_seen"] = min(seen)
+        keep_counts(winner, loser)
         if not winner.get("preview") and loser.get("preview"):
             winner["preview"] = loser["preview"]
         if not winner.get("images") and loser.get("images"):
@@ -1552,6 +1644,7 @@ def collapse_by_url(items):
         seen = [x.get("first_seen") for x in (winner, loser) if x.get("first_seen")]
         if seen:
             winner["first_seen"] = min(seen)
+        keep_counts(winner, loser)
         if not winner.get("preview") and loser.get("preview"):
             winner["preview"] = loser["preview"]
         if not winner.get("images") and loser.get("images"):
@@ -1588,6 +1681,7 @@ def collapse_by_media(items):
         seen = [x.get("first_seen") for x in (winner, loser) if x.get("first_seen")]
         if seen:
             winner["first_seen"] = min(seen)
+        keep_counts(winner, loser)
         if not winner.get("preview") and loser.get("preview"):
             winner["preview"] = loser["preview"]
         if not winner.get("text") and loser.get("text"):
@@ -1657,6 +1751,7 @@ def collapse_prefixes(items):
             seen = [x.get("first_seen") for x in (winner, loser) if x.get("first_seen")]
             if seen:
                 winner["first_seen"] = min(seen)
+            keep_counts(winner, loser)
             if not winner.get("preview") and loser.get("preview"):
                 winner["preview"] = loser["preview"]
             if not winner.get("images") and loser.get("images"):
@@ -1726,6 +1821,7 @@ def merge(existing, fresh, cfg):
             post["first_seen"] = old.get("first_seen", stamp)
             post["published"] = post.get("published") or old.get("published", "")
             post["preview"] = post.get("preview") or old.get("preview", "")
+            keep_counts(post, old)
             by_id[post["id"]] = post
         else:
             post["first_seen"] = stamp
@@ -1942,6 +2038,9 @@ def merge_parts(args):
     log(f"Merged {len(parts)} shard(s). {len(fresh)} scraped, {added} new, "
         f"{len(items)} in feed, {ok_count}/{len(status)} sources ok"
         f"{f', {removed} stale preview(s) removed' if removed else ''}.")
+    # How many, never the numbers: a post could be looked up by its counts.
+    log(f"Numbers: {sum(1 for p in fresh if p.get('counts'))} of {len(fresh)} scraped posts, "
+        f"{len({p['handle'] for p in fresh if p.get('counts')})} of {ok_count} pages")
     if ok_count == 0 and not items:
         log("No source succeeded and there is nothing cached — check the errors above.")
         return 1
