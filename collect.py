@@ -927,9 +927,17 @@ def open_post_url(posts, handle):
         return bool(u) and "facebook.com" in u and ("/posts/" in u or "permalink.php" in u)
     for p in sorted(posts, key=lambda p: p.get("published") or "", reverse=True):
         if usable(p.get("url")):
-            return p["url"]
+            return plain_post_url(p["url"])
     known = (load_json(RECENT_PATH, {}) or {}).get(handle.lower())
-    return known if usable(known) else ""
+    return plain_post_url(known) if usable(known) else ""
+
+
+def plain_post_url(url):
+    """permalink.php?story_fbid=X&id=Y as /Y/posts/X, the form runners get answered."""
+    m = re.search(r"[?&]story_fbid=(\w+)", url), re.search(r"[?&]id=(\d+)", url)
+    if "permalink.php" in url and all(m):
+        return f"https://www.facebook.com/{m[1].group(1)}/posts/{m[0].group(1)}"
+    return url
 
 
 def fetch_fb_public_html(handle, label, limit, session):
