@@ -1244,6 +1244,8 @@ def fetch_with_browser(platform, handle, label, limit, cookies, cfg):
         ts = parse_twitter_date(item.get("iso_time")) or parse_loose_time(item.get("raw_time"))
         vids = [v for v in (item.get("videos") or [])]
         text = (item.get("text") or "").strip()
+        if platform == "facebook":
+            text = drop_hidden(text)
         posts.append({
             "id": post_id(item.get("url"), text, platform, handle,
                           item.get("images") or []),
@@ -1451,6 +1453,9 @@ def save_preview(url, session, cfg):
     img = Image.open(io.BytesIO(r.content))
     if img.mode in ("RGBA", "P", "LA"):
         img = img.convert("RGB")
+    # One flat colour is the background of a text post, not a picture.
+    if all(hi - lo <= 8 for lo, hi in img.convert("RGB").resize((32, 32)).getextrema()):
+        return ""
     max_w = int(cfg.get("preview_max_width", 900))
     if img.width > max_w:
         img = img.resize((max_w, max(1, round(img.height * max_w / img.width))), Image.LANCZOS)
@@ -1790,6 +1795,31 @@ FURNITURE = re.compile(
     r"|write a comment|view previous comments|see translation)\b[:\s]*$", re.I)
 
 
+# Lines Facebook hides on the page for screen readers. They sit ABOVE the body
+# and only turn up when a post had to be read off the whole card.
+HIDDEN = re.compile(
+    r"^(?:accounts with a verified badge have been authenticated.*"
+    r"|.{0,40}\bago, view post|(?:just now|yesterday.{0,20}), view post)$", re.I)
+HIDDEN_DATE = re.compile(r"^(?:mon|tues|wednes|thurs|fri|satur|sun)day, \w+ \d{1,2}, \d{4} at \d.*$", re.I)
+BARE_NUMBER = re.compile(r"^[\d.,]+\s?[KM]?$", re.I)
+
+
+def drop_hidden(text):
+    """Remove screen-reader lines, and the reaction total that trails with them.
+
+    Someone can write a date or a number on a line of their own, so those only
+    go when an unmistakable hidden line proves the card was read whole.
+    """
+    lines = (text or "").split("\n")
+    if not any(HIDDEN.match(l.strip()) for l in lines[:4]):
+        return text or ""
+    head = [l for l in lines[:5] if not HIDDEN.match(l.strip()) and not HIDDEN_DATE.match(l.strip())]
+    lines = head + lines[5:]
+    while lines and (not lines[-1].strip() or BARE_NUMBER.match(lines[-1].strip())):
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
 def clean_body(text):
     """Cut a post's text off where its comment thread begins.
 
@@ -1800,7 +1830,7 @@ def clean_body(text):
     them to age out.
     """
     kept = []
-    for line in (text or "").split("\n"):
+    for line in drop_hidden(text).split("\n"):
         if FURNITURE.match(line.strip()):
             break
         kept.append(line)
@@ -1811,6 +1841,12 @@ def merge(existing, fresh, cfg):
     for p in list(existing) + list(fresh):
         cleaned = clean_body(p.get("text"))
         if cleaned != (p.get("text") or ""):
+            # Read off the whole card, so its "picture" may be just the coloured
+            # background behind a text post. Those come from Facebook's own
+            # artwork folder, never from the page's uploads.
+            pics = p.get("images") or []
+            if pics and drop_hidden(p.get("text")) != p.get("text") and all("/t39.10873-6/" in u for u in pics):
+                p["images"], p["preview"] = [], ""
             p["text"] = cleaned
     by_id = {p["id"]: p for p in existing}
     stamp = iso(now_utc())
