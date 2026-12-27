@@ -6,7 +6,7 @@ name: Collect feed
 # twenty-seven pages therefore only ever got the first few.
 #
 # Every GitHub-hosted job is a fresh VM, so the fix is to stop asking from one
-# address. Nine parallel shards ask for three pages each - well under the
+# address. Twelve parallel shards ask for three pages each - well under the
 # threshold, with room for the browser pass on every source - and a merge job
 # folds the results into feed.json.
 #
@@ -46,7 +46,7 @@ jobs:
       # One shard being blocked must not cancel the others.
       fail-fast: false
       matrix:
-        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
 
     steps:
       - uses: actions/checkout@v7
@@ -172,7 +172,7 @@ jobs:
           FEED_PASSPHRASE: ${{ secrets.FEED_PASSPHRASE }}
         run: |
           python collect.py --verbose \
-            --shard ${{ matrix.shard }} --shards 9 \
+            --shard ${{ matrix.shard }} --shards 12 \
             --out "part-${{ matrix.shard }}.enc"
 
       - name: Hand the catch to the merge job
@@ -186,8 +186,8 @@ jobs:
 
   merge:
     needs: shard
-    # Merge whatever came back. Waiting for all nine to succeed would throw
-    # away eight good shards because one was blocked.
+    # Merge whatever came back. Waiting for all of them to succeed would throw
+    # away good shards because one was blocked.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
