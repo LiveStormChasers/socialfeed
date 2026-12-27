@@ -2149,6 +2149,78 @@ def remember_last_good(status, previous):
             row["missing_since"] = old.get("missing_since") or now
 
 
+# When something is worth writing down. One missed run is normal, so a page only
+# goes in the log after half an hour of misses.
+LOG_PAGE_MIN, LOG_GAP_MIN, LOG_DAYS, LOG_MAX = 30, 25, 14, 200
+
+
+def minutes_between(a, b):
+    try:
+        t = [datetime.fromisoformat((x or "").replace("Z", "+00:00")) for x in (a, b)]
+        return (t[1] - t[0]).total_seconds() / 60
+    except ValueError:
+        return 0
+
+
+def fill_missing(status, cfg):
+    """A job that died takes its pages with it. Give them a row, so they show
+    up as missed instead of quietly vanishing from the page."""
+    have = {src_tag(s.get("platform"), s.get("handle")) for s in status}
+    for s in cfg.get("sources") or []:
+        if s.get("enabled", True) and src_tag(s.get("platform"), s.get("handle")) not in have:
+            status.append({"platform": (s.get("platform") or "").lower(), "handle": s.get("handle"),
+                           "label": s.get("label") or s.get("handle"), "ok": False, "route": "",
+                           "error": "its job did not report", "checked": iso(now_utc())})
+
+
+def update_issues(previous, status, fresh):
+    """The site's issue log: what went wrong, when it began and when it ended.
+
+    An issue is opened once and closed once, however many runs it lasts.
+    """
+    now = iso(now_utc())
+    log_ = [dict(i) for i in (previous.get("issues") or []) if isinstance(i, dict)]
+    open_ = {i["key"]: i for i in log_ if not i.get("end")}
+    seen = {}
+
+    def raise_(key, kind, start, **more):
+        seen[key] = True
+        if key in open_:
+            open_[key].update(more)
+        else:
+            log_.append({"key": key, "kind": kind, "start": start, "end": "", **more})
+
+    last = previous.get("generated")
+    gap = minutes_between(last, now)
+    if gap > LOG_GAP_MIN:
+        log_.append({"key": "gap", "kind": "gap", "start": last, "end": now})
+
+    missed = [s for s in status if not s.get("ok")]
+    lost = [s for s in missed if s.get("error") == "its job did not report"]
+    many = len(status) >= 9 and len(missed) - len(lost) >= len(status) / 3
+    if many:
+        raise_("blocked", "blocked", now, pages=len(missed) - len(lost), of=len(status))
+    if lost:
+        raise_("job", "job", now, pages=len(lost))
+    with_numbers = sum(1 for p in fresh if p.get("counts"))
+    if len(fresh) >= 10 and with_numbers < len(fresh) / 2:
+        raise_("numbers", "numbers", now)
+    for s in missed:
+        since = s.get("missing_since")
+        key = "page:" + src_tag(s.get("platform"), s.get("handle"))
+        # While most pages are being refused, that is one problem, not thirty.
+        if key in open_ or (not many and minutes_between(since, now) >= LOG_PAGE_MIN):
+            raise_(key, "page", since or now, name=s.get("label") or s.get("handle"),
+                   error=(s.get("error") or "")[:200])
+    for key, i in open_.items():
+        if key not in seen:
+            i["end"] = now
+    cutoff = iso(now_utc() - timedelta(days=LOG_DAYS))
+    log_ = [i for i in log_ if not i.get("end") or i["end"] >= cutoff]
+    log_.sort(key=lambda i: i.get("start") or "", reverse=True)
+    return log_[:LOG_MAX]
+
+
 def merge_parts(args):
     """Second phase: fold every shard's partial result into feed.json."""
     cfg = load_config()
@@ -2208,8 +2280,10 @@ def merge_parts(args):
     items, added = merge(existing, fresh, cfg)
     removed = prune_media(items)
 
+    fill_missing(status, cfg)
     status.sort(key=lambda s: (s.get("platform", ""), s.get("handle", "")))
     remember_last_good(status, previous)
+    issues = update_issues(previous, status, fresh)
     cats = category_map(cfg)
     for row in status:
         row["tag"] = src_tag(row.get("platform"), row.get("handle"))
@@ -2221,6 +2295,8 @@ def merge_parts(args):
         "count": len(items),
         "order_cursor": cursor,
         "media_key": media_key,
+        "issues": issues,
+        "issues_since": previous.get("issues_since") or iso(now_utc()),
         "sources": status,
         "items": items,
     })
