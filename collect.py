@@ -48,6 +48,7 @@ CONFIG_PATH = BASE / "sources.json"
 FEED_PATH = BASE / "feed.json"
 MEDIA_DIR = BASE / "media"
 CLOUD_STATE = BASE / ".cloud.json"     # written by cloud.py pull
+RECENT_PATH = BASE / ".recent.json"    # written by cloud.py sources
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36")
@@ -703,6 +704,10 @@ def fragment_payload(node):
         if counts:
             out["counts"] = counts
 
+    who = node.get("actors")
+    if isinstance(who, list) and who and isinstance(who[0], dict) and who[0].get("id"):
+        out["owner"] = str(who[0]["id"])
+
     return out
 
 
@@ -728,7 +733,7 @@ def harvest_fb_posts(node, found=None):
         if not part:
             continue
         slot = found.setdefault(key, {})
-        for field in ("text", "created", "url", "counts"):
+        for field in ("text", "created", "url", "counts", "owner"):
             if field in part and field not in slot:
                 slot[field] = part[field]
         for field in ("images", "videos"):
@@ -738,6 +743,20 @@ def harvest_fb_posts(node, found=None):
                     if u not in merged:
                         merged.append(u)
     return found
+
+
+def borrowed(payload):
+    """Posts by someone else that sit inside a post that shared them."""
+    out = set()
+    for n in walk_json(payload):
+        inner = n.get("attached_story") if isinstance(n, dict) else None
+        if not isinstance(inner, dict):
+            continue
+        mine, theirs = fragment_payload(n).get("owner"), {}
+        for k, v in harvest_fb_posts(inner).items():
+            theirs[k] = v.get("owner")
+        out |= {k for k, who in theirs.items() if mine and who and who != mine}
+    return out
 
 
 def script_payloads(html):
@@ -813,21 +832,22 @@ def normalise_fb_post(key, slot, handle, label):
     return post
 
 
+def post_link(url):
+    """The part of a post's address that is the same in every form of it."""
+    m = re.search(r"pfbid\w{6,}", url or "")
+    return m.group(0) if m else facebook_post_number(url) or canonical_url(url)
+
+
 def match_counts(posts, found):
     """Put the numbers from the page's data onto posts read off the screen.
 
     The two describe the same page view, so the link is the same in both. Text
     is the fallback, and only when it is long enough to mean something.
     """
-    def link(url):
-        # The post's own code is the same whichever address form carries it.
-        m = re.search(r"pfbid\w{6,}", url)
-        return m.group(0) if m else facebook_post_number(url) or canonical_url(url)
-
     slots = [v for v in found.values() if v.get("counts")]
-    by_url = {link(v["url"]): v for v in slots if v.get("url")}
+    by_url = {post_link(v["url"]): v for v in slots if v.get("url")}
     for p in posts:
-        slot = by_url.get(link(p["url"])) if p.get("url") else None
+        slot = by_url.get(post_link(p["url"])) if p.get("url") else None
         body = dedup_text(p.get("text"))
         if slot is None and len(body) >= PREFIX_MIN:
             hits = [v for v in slots if dedup_text(v.get("text")).startswith(body)]
@@ -837,29 +857,86 @@ def match_counts(posts, found):
     return posts
 
 
+FB_HEADERS = {
+    "User-Agent": UA,
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Upgrade-Insecure-Requests": "1",
+}
+
+
+def fetch_fb_post_page(url, handle, label, limit, session):
+    """Route 2: one post's own page, which carries the page's last ten or so.
+
+    A page's front door shows a logged-out visitor one post. A post's own page
+    lists the ones around it, complete, with their share counts - so a single
+    request here both refreshes the numbers on recent posts and finds any that
+    went up between two runs.
+    """
+    r = session.get(url, timeout=45, headers=FB_HEADERS)
+    vlog(f"post page {url} -> HTTP {r.status_code}, {len(r.content)} bytes")
+    if not r.ok:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    found = {}
+    # The page can run to 17MB, nearly all of it comments. The posts sit in the
+    # few blocks that carry the share bar.
+    for m in re.finditer(r"<script[^>]*>(.*?)</script>", r.text, re.S):
+        blob = m.group(1).strip()
+        if blob.startswith("{") and "comet_ufi_summary_and_actions_renderer" in blob:
+            try:
+                harvest_fb_posts(json.loads(blob), found)
+            except ValueError:
+                continue
+    # Shared posts sit inside the ones that shared them. Keep only what the
+    # owner of the post we asked for wrote.
+    want = post_link(url)
+    owner = next((v.get("owner") for k, v in found.items()
+                  if k == want or (v.get("url") and post_link(v["url"]) == want)), None)
+    if not owner:
+        raise RuntimeError("post page did not hold the post asked for")
+    posts = [normalise_fb_post(k, v, handle, label) for k, v in found.items()
+             if v.get("owner") == owner and v.get("created")]
+    posts = [p for p in posts if p["text"] or p["images"] or p["has_video"]]
+    posts.sort(key=lambda p: p.get("published") or "", reverse=True)
+    return posts[:limit]
+
+
+def open_post_url(posts, handle):
+    """An ordinary post of this page's to open, or "".
+
+    Not a reel: a reel's page lists other people's reels instead. When the
+    newest post is one, use the last ordinary post the feed already holds.
+    """
+    def usable(u):
+        return bool(u) and "facebook.com" in u and ("/posts/" in u or "permalink.php" in u)
+    for p in sorted(posts, key=lambda p: p.get("published") or "", reverse=True):
+        if usable(p.get("url")):
+            return p["url"]
+    known = (load_json(RECENT_PATH, {}) or {}).get(handle.lower())
+    return known if usable(known) else ""
+
+
 def fetch_fb_public_html(handle, label, limit, session):
     """Route 1: logged-out page fetch, post data read out of the script blobs."""
     last = ""
     for template in FB_PAGE_URLS:
         url = handle if handle.startswith("http") else template.format(handle=handle)
         try:
-            r = session.get(url, timeout=35, headers={
-                "User-Agent": UA,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-US,en;q=0.9",
-                "Sec-Fetch-Dest": "document",
-                "Sec-Fetch-Mode": "navigate",
-                "Sec-Fetch-Site": "none",
-                "Upgrade-Insecure-Requests": "1",
-            })
+            r = session.get(url, timeout=35, headers=FB_HEADERS)
             vlog(f"public html {url} -> HTTP {r.status_code}, {len(r.content)} bytes")
             if not r.ok:
                 last = f"HTTP {r.status_code}"
                 continue
 
-            found = {}
+            found, others = {}, set()
             for payload in script_payloads(r.text):
                 harvest_fb_posts(payload, found)
+                others |= borrowed(payload)
+            for k in others:
+                found.pop(k, None)
             if not found:
                 last = f"page rendered but held no post objects ({len(r.content)} bytes)"
                 continue
@@ -1321,6 +1398,15 @@ def collect_facebook(handle, label, limit, cfg, session, secrets, budget=None):
             log("  ! three pages in a row came back stripped - Facebook is "
                 "throttling this runner; stopping Facebook for this run")
 
+    deep = False
+    if not budget.get("throttled") and len(posts) < limit:
+        opened = open_post_url(posts, handle)
+        if opened:
+            if posts:
+                time.sleep(random.uniform(1.0, 2.5))
+            absorb("post page", lambda: fetch_fb_post_page(opened, handle, label, limit, session))
+            deep = notes[-1].startswith("post page: +")
+
     eligible = budget.get("eligible")
     # The browser route goes to the same IP, and in the run that exposed this
     # it hit a login wall at the same moment the fetches started coming back
@@ -1329,7 +1415,10 @@ def collect_facebook(handle, label, limit, cfg, session, secrets, budget=None):
                   and not budget.get("throttled")
                   and (eligible is None or handle in eligible))
 
-    if len(posts) < limit and may_browse:
+    # The post page already gave everything the browser could, and with numbers.
+    if deep:
+        pass
+    elif len(posts) < limit and may_browse:
         before = len(posts)
         budget["browser"] -= 1
         absorb("logged-out browser",
@@ -2046,6 +2135,18 @@ def merge_parts(args):
     # images come from fbcdn, which has not been the thing refusing us, and
     # doing it in one place keeps the media folder consistent.
     previous = load_json(FEED_PATH, {}) or {}
+    # A page that posts rarely lists posts from weeks ago. merge() would drop
+    # them again, so do not fetch their pictures first.
+    keep_days = int(cfg.get("keep_days", 45))
+    if keep_days > 0:
+        cutoff = iso(now_utc() - timedelta(days=keep_days))
+        fresh = [p for p in fresh if not p.get("published_exact") or p.get("published", "") >= cutoff]
+    # Facebook signs picture addresses anew on every view, so the same photo
+    # looked new each run and was fetched and stored all over again.
+    have = {p["id"]: p["preview"] for p in previous.get("items", []) if p.get("preview")}
+    for p in fresh:
+        if not p.get("preview") and p["id"] in have:
+            p["preview"] = have[p["id"]]
     media_key = use_media_key(previous)
     STORED.update((load_json(CLOUD_STATE, {}) or {}).get("media", []))
     if fresh:

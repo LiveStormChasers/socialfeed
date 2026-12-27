@@ -24,6 +24,7 @@ SITE = os.environ.get("FEED_SITE", "").rstrip("/")
 AUDIENCE = "lsc-socialfeed"
 FEED, SOURCES, MEDIA = BASE / "feed.json", BASE / "sources.json", BASE / "media"
 STATE = BASE / ".cloud.json"            # what we started from; gitignored
+RECENT = BASE / ".recent.json"          # an ordinary post for each page; gitignored
 _token = [None, 0.0]
 
 
@@ -67,6 +68,18 @@ def sources():
         print("page list: loaded from private storage")
     else:
         print("page list: none in storage yet, using the secret")
+    # One ordinary post per page, for when a page's newest is a reel.
+    try:
+        r = call("GET", "feed.json")
+        known = {}
+        if r.status_code == 200:
+            for p in sorted(r.json()["items"], key=lambda p: p.get("sort_time", "")):
+                if any(k in (p.get("url") or "") for k in ("/posts/", "permalink.php")):
+                    known[p["handle"].lower()] = p["url"]
+        RECENT.write_text(json.dumps(known))
+        print(f"recent posts: known for {len(known)} page(s)")
+    except (RuntimeError, ValueError, KeyError) as exc:
+        print(f"recent posts: not loaded ({type(exc).__name__})")
 
 
 def pull():
