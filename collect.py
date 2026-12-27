@@ -666,11 +666,42 @@ def post_counts(node):
     return {}
 
 
+TRAIL_HOURS, TRAIL_GAP_MIN = 3, 8
+
+
+def count_minute(counts):
+    """When these numbers were read, in whole minutes, or None."""
+    try:
+        at = datetime.fromisoformat((counts.get("at") or "").replace("Z", "+00:00"))
+        return int(at.timestamp() // 60)
+    except ValueError:
+        return None
+
+
 def keep_counts(winner, loser):
-    """When two records turn out to be one post, keep the newer numbers."""
+    """When two records turn out to be one post, keep the newer numbers.
+
+    The older ones are not thrown away: they become the trail, a few hours of
+    [minute, shares, reactions], which is how the page knows what is climbing.
+    """
     a, b = winner.get("counts") or {}, loser.get("counts") or {}
-    if b and b.get("at", "") > a.get("at", ""):
-        winner["counts"] = b
+    if not a and not b:
+        return
+    new, old = (b, a) if b.get("at", "") > a.get("at", "") else (a, b)
+    points = {}
+    for c in (old, new):
+        for p in c.get("was") or []:
+            points[p[0]] = p
+    t_old, t_new = count_minute(old), count_minute(new)
+    if t_old is not None and t_new is not None and t_old < t_new and old.get("shares") is not None:
+        points[t_old] = [t_old, old["shares"], old.get("reactions")]
+    trail = []
+    for t in sorted(points):
+        if t_new is not None and t_new - TRAIL_HOURS * 60 <= t < t_new \
+                and (not trail or t - trail[-1][0] >= TRAIL_GAP_MIN):
+            trail.append(points[t])
+    winner["counts"] = {**{k: v for k, v in new.items() if k != "was"},
+                        **({"was": trail} if trail else {})}
 
 
 def fragment_payload(node):
