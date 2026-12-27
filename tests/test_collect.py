@@ -1239,5 +1239,19 @@ _posts, _st = C.collect_facebook("somebody", "X", 10, {}, _s, {}, {"browser": 3,
 C.fetch_with_browser = _b; C.RECENT_PATH = _rp
 check("with the post page read, no browser is needed", _st["ok"] and len(_posts) == 5 and "browser" not in _st["route"], _st["route"])
 
+# ---- the trail that shows what is climbing ----
+def _c(mins, shares, **k): return {"shares": shares, "reactions": shares * 2, "at": C.iso(C.now_utc() - timedelta(minutes=mins)), **k}
+_it = [dict(a_post("tr", "n"), counts=_c(240, 1))]
+for _m in range(230, -1, -10):
+    _it, _ = C.merge(_it, [dict(a_post("tr", "n"), counts=_c(_m, 240 - _m))], {})
+_tr = _it[0]["counts"]
+check("the newest number is the one shown", _tr["shares"] == 240)
+check("the trail climbs and covers three hours", 15 <= len(_tr["was"]) <= 19
+      and [p[1] for p in _tr["was"]] == sorted(p[1] for p in _tr["was"]), str(_tr["was"]))
+_it2, _ = C.merge(_it, [a_post("tr", "n")], {})
+check("a run without numbers leaves number and trail alone", _it2[0]["counts"] == _tr)
+_it3, _ = C.merge([dict(_it2[0])], [], {})
+check("merging a post with itself adds nothing", _it3[0]["counts"] == _tr)
+
 print("\n" + ("FAILED: " + ", ".join(fails) if fails else "All checks passed."))
 sys.exit(1 if fails else 0)
