@@ -1253,5 +1253,36 @@ check("a run without numbers leaves number and trail alone", _it2[0]["counts"] =
 _it3, _ = C.merge([dict(_it2[0])], [], {})
 check("merging a post with itself adds nothing", _it3[0]["counts"] == _tr)
 
+# ---- issue log ----
+def _ago(m): return C.iso(C.now_utc() - timedelta(minutes=m))
+def _rows(bad=(), n=12, since=0, err="x"):
+    return [{"platform": "facebook", "handle": f"p{i}", "label": f"P{i}", "ok": i not in bad,
+             "error": err if i in bad else "", "missing_since": _ago(since) if i in bad else ""} for i in range(n)]
+_good = [{"counts": {"shares": 1}}] * 20
+def _run(prev, rows, fresh=_good, mins=10):
+    return {"issues": C.update_issues({"generated": _ago(mins), **prev}, rows, fresh)}
+check("a clean run logs nothing", _run({}, _rows())["issues"] == [])
+check("one missed run logs nothing", _run({}, _rows({1}, since=10))["issues"] == [])
+_f = _run({}, _rows({1}, since=40))
+check("half an hour of misses opens one issue, from when it began",
+      len(_f["issues"]) == 1 and _f["issues"][0]["name"] == "P1" and C.minutes_between(_f["issues"][0]["start"], _ago(0)) > 35)
+_f2 = _run(_f, _rows({1}, since=50))
+check("the same trouble is not logged twice", len(_f2["issues"]) == 1 and not _f2["issues"][0]["end"])
+_f3 = _run(_f2, _rows())
+check("recovering closes it", len(_f3["issues"]) == 1 and _f3["issues"][0]["end"])
+_f4 = _run(_f3, _rows({1}, since=40))
+check("the next time is a new entry", len(_f4["issues"]) == 2)
+_b = _run({}, _rows(set(range(6)), since=60))
+check("many pages refused at once is one issue", [i["kind"] for i in _b["issues"]] == ["blocked"], str(_b))
+_g = _run({}, _rows(), mins=70)
+check("a stop is logged when it comes back", _g["issues"][0]["kind"] == "gap" and _g["issues"][0]["end"])
+check("the very first run is not a stop", C.update_issues({}, _rows(), _good) == [])
+check("numbers drying up is logged", _run({}, _rows(), [{}] * 20)["issues"][0]["kind"] == "numbers")
+_st = _rows(n=2)
+C.fill_missing(_st, {"sources": [{"platform": "facebook", "handle": "p0"}, {"platform": "facebook", "handle": "lost", "label": "Lost"},
+                                 {"platform": "x", "handle": "parked", "enabled": False}]})
+check("a dead job's pages still get a row", [s["handle"] for s in _st] == ["p0", "p1", "lost"])
+check("and it is logged", _run({}, _st)["issues"][0]["kind"] == "job")
+
 print("\n" + ("FAILED: " + ", ".join(fails) if fails else "All checks passed."))
 sys.exit(1 if fails else 0)
