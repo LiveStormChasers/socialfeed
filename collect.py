@@ -2091,7 +2091,10 @@ def merge(existing, fresh, cfg):
             added += 1
 
     items = collapse_twins(list(by_id.values()))
+    # A page's name in the watch list can change; saved posts take the new one.
+    names = {(p.get("platform"), p.get("handle")): p["source"] for p in fresh if p.get("source")}
     for p in items:
+        p["source"] = names.get((p.get("platform"), p.get("handle")), p.get("source", ""))
         p["sort_time"] = p.get("published") or p.get("first_seen") or stamp
     items.sort(key=lambda p: p["sort_time"], reverse=True)
 
