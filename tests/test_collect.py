@@ -1298,6 +1298,11 @@ _k = dict(_p1, preview="media/keep.bin"); _k.pop("sure")
 _m, _ = C.merge([_k], [dict(_p1)], {})
 check("a right picture is left alone", _m[0]["preview"] == "media/keep.bin")
 
+_o = [dict(a_post(f"nm{i}", "n"), source="Old Name", published=C.iso(C.now_utc() - timedelta(hours=i + 1))) for i in range(3)]
+_m, _ = C.merge([dict(p) for p in _o] + [dict(a_post("oth", "other"), source="Other")], [dict(_o[0], source="New Name")], {})
+check("a new name reaches posts already saved, and only that page's",
+      sorted(p["source"] for p in _m) == ["New Name"] * 3 + ["Other"], str([p["source"] for p in _m]))
+
 # ---- issue log ----
 def _ago(m): return C.iso(C.now_utc() - timedelta(minutes=m))
 def _rows(bad=(), n=12, since=0, err="x"):
