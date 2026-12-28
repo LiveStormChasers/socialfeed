@@ -589,10 +589,37 @@ VIDEO_KEYS = ("playable_url", "playable_url_quality_hd", "browser_native_hd_url"
               "browser_native_sd_url", "hd_src", "sd_src")
 
 
+# Facebook's own artwork: coloured backgrounds behind text posts, and stickers.
+# Never a page's upload, and shared by every post that uses the same one.
+ARTWORK = re.compile(r"/t39\.(?:10873|1997)-\d+/")
+# Parts of a post that hold other people's pictures, or none of its own.
+NOT_THE_POST = ("feedback", "comet_ufi_summary_and_actions_renderer", "comments",
+                "interesting_top_level_comments", "text_format_metadata")
+
+
+def own_parts(node):
+    """walk_json, without the comments and the coloured background."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, dict):
+            if n.get("__typename") == "Comment":
+                continue
+            yield n
+            stack.extend(v for k, v in reversed(list(n.items()))
+                         if isinstance(v, (dict, list)) and k not in NOT_THE_POST)
+        elif isinstance(n, list):
+            stack.extend(reversed(n))
+
+
+def own_pictures(urls):
+    return [u for u in urls or [] if not ARTWORK.search(str(u))]
+
+
 def deep_collect(node, want_keys, limit=24):
     """Pull URLs living under any of want_keys, at any depth."""
     out = []
-    for n in walk_json(node):
+    for n in own_parts(node):
         if not isinstance(n, dict):
             continue
         for k, v in n.items():
@@ -696,7 +723,10 @@ def keep_counts(winner, loser):
     if t_old is not None and t_new is not None and t_old < t_new and old.get("shares") is not None:
         points[t_old] = [t_old, old["shares"], old.get("reactions")]
     trail = []
+    born = count_minute({"at": winner.get("published")}) if winner.get("published_exact") else None
     for t in sorted(points):
+        if born is not None and t < born - 2:
+            continue                        # read off some other post
         if t_new is not None and t_new - TRAIL_HOURS * 60 <= t < t_new \
                 and (not trail or t - trail[-1][0] >= TRAIL_GAP_MIN):
             trail.append(points[t])
@@ -724,7 +754,8 @@ def fragment_payload(node):
 
     if "attachments" in node or "comet_sections" in node:
         imgs = [u for u in deep_collect(node, MEDIA_KEYS)
-                if isinstance(u, str) and ("scontent" in u or "fbcdn" in u)]
+                if isinstance(u, str) and ("scontent" in u or "fbcdn" in u)
+                and not ARTWORK.search(u)]
         vids = [u for u in deep_collect(node, VIDEO_KEYS)
                 if isinstance(u, str) and u.startswith("http")]
         if imgs:
@@ -860,6 +891,7 @@ def normalise_fb_post(key, slot, handle, label):
     }
     if slot.get("counts"):
         post["counts"] = {**slot["counts"], "at": iso(now_utc())}
+    post["sure"] = True         # read from the page's data; merge() takes this off
     return post
 
 
@@ -1156,6 +1188,9 @@ FB_EXTRACT = r"""
     a.querySelectorAll('img').forEach(i => {
       const s = i.currentSrc || i.src || '';
       if (!s || s.startsWith('data:') || !/scontent|fbcdn/.test(s)) return;
+      if (/\/t39\.(10873|1997)-\d+\//.test(s)) return;      // stickers, coloured backgrounds
+      const box = i.closest('div[role="article"]');
+      if (box !== a && /^(comment|reply)/i.test((box && box.getAttribute('aria-label')) || '')) return;
       const w = i.naturalWidth || i.width || 0, h = i.naturalHeight || i.height || 0;
       if ((w && w < 200) || (h && h < 200)) return;
       if (!images.includes(s)) images.push(s);
@@ -1423,6 +1458,9 @@ def collect_facebook(handle, label, limit, cfg, session, secrets, budget=None):
             return
         added = 0
         for post in got:
+            twin = next((p for p in posts if p["id"] == post["id"]), None)
+            if twin is not None and different_posts(post, twin):
+                post["id"] = hashlib.sha1(f"{post['id']}|{post['published']}".encode()).hexdigest()[:16]
             if post["id"] in seen:
                 continue
             seen.add(post["id"])
@@ -1815,6 +1853,10 @@ def collapse_by_media(items):
     for p in items:
         media = (facebook_media_id(p.get("images"))
                  if (p.get("platform") or "").lower() == "facebook" else "")
+        prev = best.get(((p.get("handle") or "").lower(), media)) if media else None
+        if prev is not None and different_posts(p, prev):
+            passthrough.append(p)           # the same picture, used twice
+            continue
         if not media:
             passthrough.append(p)
             continue
@@ -1978,7 +2020,46 @@ def clean_body(text):
     return "\n".join(kept).strip()
 
 
+def different_posts(a, b):
+    """True when both say exactly when they went up, and it was not together."""
+    if not (a.get("published_exact") and b.get("published_exact")):
+        return False
+    x, y = count_minute({"at": a.get("published")}), count_minute({"at": b.get("published")})
+    return x is not None and y is not None and abs(x - y) > 2
+
+
+def set_right(existing, fresh):
+    """Undo what an earlier run got wrong, before anything is matched up.
+
+    A sticker from the comments, or the coloured background behind the words,
+    used to be saved as the post's picture. Two posts on the same background
+    then looked like one, and one took the other's numbers.
+    """
+    now_known = {((p.get("handle") or "").lower(), p.get("published")): p
+                 for p in fresh if p.get("sure") and p.get("published")}
+    for p in existing:
+        if (p.get("platform") or "").lower() != "facebook":
+            continue
+        pics = own_pictures(p.get("images"))
+        if len(pics) != len(p.get("images") or []):
+            p["images"] = pics
+            if not pics:
+                p["preview"] = ""
+        true = now_known.get(((p.get("handle") or "").lower(), p.get("published")))
+        if true is not None and p.get("published_exact") \
+                and facebook_media_id(true.get("images")) != facebook_media_id(p.get("images")):
+            p["images"], p["preview"] = list(true.get("images") or []), true.get("preview") or ""
+        first = min((w[0] for w in (p.get("counts") or {}).get("was") or []), default=None)
+        born = count_minute({"at": p.get("published")}) if p.get("published_exact") else None
+        if first is not None and born is not None and first < born - 2:
+            p.pop("counts")
+
+
 def merge(existing, fresh, cfg):
+    for p in fresh:
+        if (p.get("platform") or "").lower() == "facebook":
+            p["images"] = own_pictures(p.get("images"))
+    set_right(existing, fresh)
     for p in list(existing) + list(fresh):
         cleaned = clean_body(p.get("text"))
         if cleaned != (p.get("text") or ""):
@@ -1993,7 +2074,11 @@ def merge(existing, fresh, cfg):
     stamp = iso(now_utc())
     added = 0
     for post in fresh:
+        post.pop("sure", None)
         old = by_id.get(post["id"])
+        if old and different_posts(post, old):
+            post["id"] = hashlib.sha1(f"{post['id']}|{post['published']}".encode()).hexdigest()[:16]
+            old = by_id.get(post["id"])
         if old:
             post["first_seen"] = old.get("first_seen", stamp)
             post["published"] = post.get("published") or old.get("published", "")
@@ -2267,7 +2352,9 @@ def merge_parts(args):
         fresh = [p for p in fresh if not p.get("published_exact") or p.get("published", "") >= cutoff]
     # Facebook signs picture addresses anew on every view, so the same photo
     # looked new each run and was fetched and stored all over again.
-    have = {p["id"]: p["preview"] for p in previous.get("items", []) if p.get("preview")}
+    set_right(previous.get("items", []), fresh)
+    have = {p["id"]: p["preview"] for p in previous.get("items", [])
+            if p.get("preview") and p.get("images")}
     for p in fresh:
         if not p.get("preview") and p["id"] in have:
             p["preview"] = have[p["id"]]
