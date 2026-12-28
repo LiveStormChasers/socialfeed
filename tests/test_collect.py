@@ -1241,17 +1241,62 @@ check("with the post page read, no browser is needed", _st["ok"] and len(_posts)
 
 # ---- the trail that shows what is climbing ----
 def _c(mins, shares, **k): return {"shares": shares, "reactions": shares * 2, "at": C.iso(C.now_utc() - timedelta(minutes=mins)), **k}
-_it = [dict(a_post("tr", "n"), counts=_c(240, 1))]
+_up = C.iso(C.now_utc() - timedelta(hours=5))
+_it = [dict(a_post("tr", "n"), published=_up, counts=_c(240, 1))]
 for _m in range(230, -1, -10):
-    _it, _ = C.merge(_it, [dict(a_post("tr", "n"), counts=_c(_m, 240 - _m))], {})
+    _it, _ = C.merge(_it, [dict(a_post("tr", "n"), published=_up, counts=_c(_m, 240 - _m))], {})
 _tr = _it[0]["counts"]
 check("the newest number is the one shown", _tr["shares"] == 240)
 check("the trail climbs and covers three hours", 15 <= len(_tr["was"]) <= 19
       and [p[1] for p in _tr["was"]] == sorted(p[1] for p in _tr["was"]), str(_tr["was"]))
-_it2, _ = C.merge(_it, [a_post("tr", "n")], {})
+_it2, _ = C.merge(_it, [dict(a_post("tr", "n"), published=_up)], {})
 check("a run without numbers leaves number and trail alone", _it2[0]["counts"] == _tr)
 _it3, _ = C.merge([dict(_it2[0])], [], {})
 check("merging a post with itself adds nothing", _it3[0]["counts"] == _tr)
+
+# ---- other people's pictures, and two posts on one background ----
+_cdn = "https://scontent-x.xx.fbcdn.net/v/"
+_BG = _cdn + "t39.10873-6/123456789_123456789012345_1234567890123456789_n.jpg?a=1"
+_STK = _cdn + "t39.1997-6/111111111_222222222222222_333333333333333333_n.webp?a=1"
+_CMT = _cdn + "t39.99422-6/888888888_444444444444444_555555555555555555_n.jpg?a=1"
+_PIC = _cdn + "t39.30808-6/666666666_666666666666666_777777777777777777_n.jpg?a=1"
+def _story(n, text, mins, shares, pics=(), comment=(_CMT, _STK)):
+    return {"post_id": str(n), "creation_time": int((C.now_utc() - timedelta(minutes=mins)).timestamp()), "actors": [{"id": "9"}],
+            "wwwURL": f"https://www.facebook.com/testpage/posts/pfbid0abcdef{n}", "message": {"text": text},
+            "attachments": [{"media": {"photo_image": {"uri": u}}} for u in pics],
+            "comet_sections": {"content": {"story": {"text_format_metadata": {"background": {"image": {"uri": _BG}}}}},
+              "feedback": {"story": {"comet_ufi_summary_and_actions_renderer": {"feedback": {"reaction_count": {"count": shares * 5}, "share_count": {"count": shares}}},
+                "feedback": {"comment_rendering_instance_for_feed_location": {"comments": {"edges": [
+                   {"node": {"__typename": "Comment", "attachments": [{"media": {"image": {"uri": u}}}]}} for u in comment]}}}}}}}
+def _read(*st):
+    return [C.normalise_fb_post(k, v, "testpage", "T") for k, v in C.harvest_fb_posts(list(st)).items()]
+_a, _b2 = _read(_story(1001, "Older words on a red background, long enough", 130, 29), _story(1002, "Newer words on a red background, long enough", 9, 12))
+check("a text post has no picture, whatever is in its comments", _a["images"] == [] and _b2["images"] == [], str(_b2["images"]))
+check("a real picture is kept, alone", _read(_story(1003, "With a photo", 5, 3, [_PIC]))[0]["images"] == [_PIC])
+_m, _ = C.merge([], [dict(_a), dict(_b2)], {})
+check("two posts on one background stay two, each with its own numbers",
+      sorted((p["text"][:5], p["counts"]["shares"], p["counts"]["reactions"]) for p in _m) == [("Newer", 12, 60), ("Older", 29, 145)], str(_m))
+check("the working mark is not saved", not any("sure" in p for p in _m))
+# the feed as it was saved wrong: sticker shown, the older post's numbers and trail
+_t = C.count_minute({"at": C.iso(C.now_utc())})
+_wrong = dict(_b2, id="old1", images=[_BG], preview="media/sticker.bin",
+              counts={"reactions": 153, "shares": 29, "at": C.iso(C.now_utc() - timedelta(minutes=3)), "was": [[_t - 120, 6, 0], [_t - 13, 22, 140]]})
+_wrong.pop("sure")
+_m, _ = C.merge([dict(_wrong)], [dict(_a), dict(_b2)], {})
+_n = [p for p in _m if p["text"].startswith("Newer")]
+check("a mixed-up post is put right and the lost one comes back", len(_m) == 2 and len(_n) == 1 and not _n[0]["preview"] and _n[0]["images"] == []
+      and _n[0]["counts"]["shares"] == 12 and "was" not in _n[0]["counts"], str(_n))
+_m, _ = C.merge([dict(_wrong)], [], {})
+check("and put right even when it was not read again", not _m[0]["preview"] and "counts" not in _m[0])
+_w2 = dict(_b2, id="old2", images=[_CMT], preview="media/comment.bin"); _w2.pop("sure")
+_m, _ = C.merge([_w2], [dict(_b2)], {})
+check("a commenter's photo saved earlier goes", len(_m) == 1 and not _m[0]["preview"] and _m[0]["images"] == [], str(_m))
+_p1, _p2 = _read(_story(1004, "Morning map", 200, 5, [_PIC]), _story(1005, "Same map again tonight", 20, 7, [_PIC]))
+_m, _ = C.merge([], [dict(_p1), dict(_p2)], {}); _m, _ = C.merge(_m, [dict(_p1), dict(_p2)], {})
+check("the same picture posted twice is two posts, run after run", sorted(p["counts"]["shares"] for p in _m) == [5, 7] and len({p["id"] for p in _m}) == 2, str(len(_m)))
+_k = dict(_p1, preview="media/keep.bin"); _k.pop("sure")
+_m, _ = C.merge([_k], [dict(_p1)], {})
+check("a right picture is left alone", _m[0]["preview"] == "media/keep.bin")
 
 # ---- issue log ----
 def _ago(m): return C.iso(C.now_utc() - timedelta(minutes=m))
