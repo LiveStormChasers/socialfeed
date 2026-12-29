@@ -423,7 +423,8 @@ except RuntimeError:
     refused = True
 check("no key means no picture is written", refused)
 C.use_media_key({})
-rel = C.save_preview("https://pbs.twimg.com/media/huge.png", FakeSession(), {})
+got = C.save_preview("https://pbs.twimg.com/media/huge.png", FakeSession(), {})
+rel = got["preview"]
 out = BASE / "tests" / "tmp_media" / Path(rel).name
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
 sealed = out.read_bytes()
@@ -434,15 +435,17 @@ check("aspect ratio preserved", abs(im.height - 506) <= 2, f"{im.height}px")
 check("stored as JPEG", im.format == "JPEG")
 check("locked size is a whole 64KB step, so it matches nothing", (out.stat().st_size - 28) % 65536 == 0)
 check("2400px PNG compressed under 120KB", out.stat().st_size < 140000, f"{out.stat().st_size}B")
-size_before = out.stat().st_size
-rel2 = C.save_preview("https://pbs.twimg.com/media/huge.png", FakeSession(), {})
-check("second call reuses the cached file", rel2 == rel and out.stat().st_size == size_before)
+check("its size is recorded", got["size"] == [im.width, im.height])
+full = BASE / "tests" / "tmp_media" / Path(got["full"]).name
+_fb = full.read_bytes()
+_fi = Image.open(_io.BytesIO(AESGCM(C.MEDIA_KEY).decrypt(_fb[:12], _fb[12:], None)))
+check("the big copy is big, under another name", _fi.width == 2048 and full != out, str(_fi.size))
 
-feed_items = [{"preview": rel}]
+feed_items = [{"preview": rel, "full": got["full"]}]
 removed = C.prune_media(feed_items)
-check("referenced preview not pruned", out.exists() and removed == 0)
+check("referenced pictures not pruned", out.exists() and full.exists() and removed == 0)
 removed = C.prune_media([])
-check("unreferenced preview pruned", not out.exists() and removed == 1)
+check("unreferenced pictures pruned", not out.exists() and not full.exists() and removed == 2)
 
 # ------------------------------------------------------------- sample output
 sample = {"generated": C.iso(C.now_utc()), "count": len(items2),
@@ -1201,9 +1204,40 @@ class _S:
     def __init__(s, im): b = _io.BytesIO(); im.save(b, "JPEG"); s.b = b.getvalue()
     def get(s, *a, **k): return types.SimpleNamespace(ok=True, content=s.b)
 _md, C.MEDIA_DIR = C.MEDIA_DIR, Path(tempfile.mkdtemp()); C.use_media_key({})
-check("a flat colour is not kept as a picture", C.save_preview("https://a/1", _S(_I.new("RGB", (504, 350), (28, 28, 29))), {}) == "")
+check("a flat colour is not kept as a picture", C.save_preview("https://a/1", _S(_I.new("RGB", (504, 350), (28, 28, 29))), {}) == {})
 _g = _I.linear_gradient("L").convert("RGB")
-check("a real picture is kept", C.save_preview("https://a/2", _S(_g), {}).endswith(".bin"))
+check("a real picture is kept", "full" not in C.save_preview("https://a/2", _S(_g), {}) and C.save_preview("https://a/2", _S(_g), {})["size"] == [256, 256])
+
+# ---- the full size, and sharpening what was saved small ----
+_u = "https://scontent-x.xx.fbcdn.net/v/t39.30808-6/1_2_3_n.jpg?stp=dst-jpg_tt6&cstp=mx1638x2048&ctp=s640x640&_nc_cat=1&oh=h&oe=e"
+check("the shrinking is taken off a picture's address", C.full_size(_u) == _u.replace("&ctp=s640x640", ""))
+check("other addresses are left alone", C.full_size("https://pbs.twimg.com/a.jpg?ctp=1&x=2") == "https://pbs.twimg.com/a.jpg?ctp=1&x=2"
+      and C.full_size(_u.replace("cstp=mx1638x2048&", "")) == _u.replace("cstp=mx1638x2048&", ""))
+class _FB:
+    """Hands out 640 for the small address and 2048 for the full one."""
+    def __init__(s, full=True, up=True): s.asked, s.full, s.up = [], full, up
+    def get(s, url, **k):
+        s.asked.append(url)
+        if not s.up or ("ctp=s" not in url and not s.full): return types.SimpleNamespace(ok=False, content=b"")
+        b = _io.BytesIO(); _g.resize((512, 640) if "ctp=s" in url else (1638, 2048)).save(b, "JPEG")
+        return types.SimpleNamespace(ok=True, content=b.getvalue())
+_s = _FB(); _q = C.save_preview(_u, _s, {})
+check("the full size is fetched, once", len(_s.asked) == 1 and _q["size"] == [900, 1125] and _q["full"], str(_q))
+_q = C.save_preview(_u, _FB(full=False), {})
+check("if it is refused the small one still comes", _q["size"] == [512, 640] and "full" not in _q)
+def _sm(i, **k): return dict(a_post(f"sm{i}", "n"), images=[_u.replace("1_2_3", f"10000{i}_200000{i}_300000{i}")], preview=f"media/old{i}.bin", published_exact=True, published=C.iso(C.now_utc() - timedelta(minutes=i * 9)), **k)
+_l = [_sm(i) for i in range(5)]; _s = _FB(); C.download_previews(_l, _s, {"sharpen_per_run": 3})
+check("small pictures are sharpened a few at a time, newest first", [bool(p.get("hd")) for p in _l] == [True] * 3 + [False] * 2 and len(_s.asked) == 3
+      and _l[4]["preview"] == "media/old4.bin")
+C.download_previews(_l, _s, {"sharpen_per_run": 3})
+check("and the rest next time, none twice", all(p.get("hd") for p in _l) and len(_s.asked) == 5)
+_l = [_sm(1)]; C.download_previews(_l, _FB(up=False), {})
+check("a failed fetch never loses the picture we have", _l[0]["preview"] == "media/old1.bin")
+_sharp = dict(_sm(1), id="s2", preview="media/new.bin", size=[900, 1125], full="media/big.bin", hd=1)
+_m, _ = C.merge([_sm(1)], [dict(_sharp)], {})
+check("the sharp picture replaces the small one in the feed", len(_m) == 1 and [_m[0].get(k) for k in C.PICTURE] == ["media/new.bin", [900, 1125], "media/big.bin", 1], str(_m))
+_m, _ = C.merge([dict(_sharp)], [dict(_sm(1), id="s2", preview="")], {})
+check("and stays when the post is read again", _m[0]["full"] == "media/big.bin" and _m[0]["hd"] == 1)
 C.MEDIA_DIR = _md
 
 # ---- one post's page brings the last ten ----
