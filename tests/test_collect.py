@@ -1337,6 +1337,38 @@ _m, _ = C.merge([dict(p) for p in _o] + [dict(a_post("oth", "other"), source="Ot
 check("a new name reaches posts already saved, and only that page's",
       sorted(p["source"] for p in _m) == ["New Name"] * 3 + ["Other"], str([p["source"] for p in _m]))
 
+# ---- looking back at posts Facebook dropped from the list ----
+import importlib.util as _iu
+_sp = _iu.spec_from_file_location("cloud", BASE / "cloud.py"); CL = _iu.module_from_spec(_sp); _sp.loader.exec_module(CL)
+def _lb(i, age, read, shares=1, h="Pg", url=None):
+    return {"handle": h, "url": url or f"https://www.facebook.com/Pg/posts/pfbid0aaaa{i}", "published_exact": True, "published": C.iso(C.now_utc() - timedelta(minutes=age)),
+            "counts": {"shares": shares, "at": C.iso(C.now_utc() - timedelta(minutes=read))}}
+_li = [_lb(1, 20, 5), _lb(2, 300, 10), _lb(3, 560, 550, 4), _lb(4, 400, 160, 1400), _lb(5, 3000, 2900, 900), _lb(6, 500, 60, 1), _lb(7, 500, 480, url="https://www.facebook.com/reel/123456")]
+_b = [CL.look_back(_li, t).get("pg", {}).get("url", "")[-1:] for t in range(4)]
+check("the ones to look back at: stuck or spreading, under a day old, never a reel, in turn", _b == ["4", "3", "6", "4"], str(_b))
+check("nothing old, nothing to look back at", CL.look_back(_li[:2], 0) == {})
+_sv = (C.fetch_fb_public_html, C.fetch_fb_post_page, C.fetch_with_browser, C.RECENT_PATH, C.time.sleep); C.time.sleep = lambda *_: None
+C.RECENT_PATH = Path(tempfile.mkdtemp()) / "r.json"
+def _st2(n, mins): return _story(n, f"Post number {n} with words enough", mins, n - 2000)
+_old = _st2(2050, 600); _oldp = _read(_old)[0]["published"]
+C.RECENT_PATH.write_text(json.dumps({"testpage": "https://www.facebook.com/testpage/posts/pfbid0abcdef2001", "#back": {"testpage": {"url": "https://www.facebook.com/testpage/posts/pfbid0abcdef2050", "published": _oldp}}}))
+class _PS:
+    def __init__(s, gone=False): s.asked, s.gone = [], gone
+    def get(s, url, **k):
+        s.asked.append(url[-4:]); st = [_st2(2001 + i, 5 + i * 9) for i in range(12)]
+        if not s.gone and "2050" in url: st.append(_old)
+        body = _pg(st)
+        return types.SimpleNamespace(ok=True, status_code=200, text=body, content=body.encode())
+C.fetch_fb_public_html = lambda *a: _read(_st2(2001, 5)); C.fetch_with_browser = lambda *a: (_ for _ in ()).throw(RuntimeError("not needed"))
+_ps = _PS(); _got, _r = C.collect_facebook("testpage", "T", 10, {}, _ps, {}, None)
+check("the dropped post comes back with new numbers, and the newest ten with it",
+      _ps.asked == ["2050"] and len(_got) == 11 and _got[-1]["counts"]["shares"] == 50 and _got[0]["counts"]["shares"] == 1, f"{_ps.asked} {len(_got)}")
+_ps = _PS(gone=True); _got, _r = C.collect_facebook("testpage", "T", 10, {}, _ps, {}, None)
+check("one that no longer opens costs nothing but a second try", _ps.asked == ["2050", "2001"] and len(_got) == 10 and _r["ok"], f"{_ps.asked} {len(_got)}")
+C.RECENT_PATH.write_text(json.dumps({"testpage": "x"})); _ps = _PS(); _got, _r = C.collect_facebook("testpage", "T", 10, {}, _ps, {}, None)
+check("with nothing to look back at it works as before", _ps.asked == ["2001"] and len(_got) == 10)
+C.fetch_fb_public_html, C.fetch_fb_post_page, C.fetch_with_browser, C.RECENT_PATH, C.time.sleep = _sv
+
 # ---- issue log ----
 def _ago(m): return C.iso(C.now_utc() - timedelta(minutes=m))
 def _rows(bad=(), n=12, since=0, err="x"):
