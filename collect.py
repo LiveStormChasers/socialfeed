@@ -47,7 +47,6 @@ BASE = Path(__file__).resolve().parent
 CONFIG_PATH = BASE / "sources.json"
 FEED_PATH = BASE / "feed.json"
 MEDIA_DIR = BASE / "media"
-CLOUD_STATE = BASE / ".cloud.json"     # written by cloud.py pull
 RECENT_PATH = BASE / ".recent.json"    # written by cloud.py sources
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -1598,7 +1597,6 @@ def collect_source(src, cfg, session, secrets, budget=None):
 # traced back to the page that posted it. The key is random and travels inside
 # the encrypted feed, so whoever can open the feed can open the pictures.
 MEDIA_KEY = None
-STORED = set()          # pictures already in private storage
 
 
 def use_media_key(previous):
@@ -1611,36 +1609,26 @@ def use_media_key(previous):
     return base64.b64encode(MEDIA_KEY).decode("ascii")
 
 
-def save_preview(url, session, cfg):
-    from PIL import Image
+def full_size(url):
+    """The same picture without Facebook's shrinking.
+
+    A post lists its pictures at card size, often only 520 across. The address
+    says so in "ctp"; without that part the same signed address gives the
+    whole picture. Only when "cstp", the size it is signed up to, is there.
+    """
+    if "fbcdn.net/" in url and "cstp=" in url:
+        return re.sub(r"&ctp=[^&]*", "", url)
+    return url
+
+
+def lock_picture(img, name, quality):
+    """Write one picture, encrypted, under a name that gives nothing away."""
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-    if not MEDIA_KEY:
-        raise RuntimeError("no media key - refusing to write an unlocked preview")
-    # Keyed name, so it cannot be matched to an image address either.
-    name = hmac.new(MEDIA_KEY, url.encode(), hashlib.sha256).hexdigest()[:20] + ".bin"
     dest = MEDIA_DIR / name
-    if name in STORED:
-        return f"media/{name}"
-    if dest.exists() and dest.stat().st_size > 0:
-        return f"media/{name}"
-
-    r = session.get(url, timeout=30, headers={"User-Agent": UA, "Referer": "https://x.com/"})
-    if not r.ok or len(r.content) > int(cfg.get("max_download_bytes", 12000000)):
-        return ""
-
-    img = Image.open(io.BytesIO(r.content))
-    if img.mode in ("RGBA", "P", "LA"):
-        img = img.convert("RGB")
-    # One flat colour is the background of a text post, not a picture.
-    if all(hi - lo <= 8 for lo, hi in img.convert("RGB").resize((32, 32)).getextrema()):
-        return ""
-    max_w = int(cfg.get("preview_max_width", 900))
-    if img.width > max_w:
-        img = img.resize((max_w, max(1, round(img.height * max_w / img.width))), Image.LANCZOS)
     MEDIA_DIR.mkdir(exist_ok=True)
     buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=int(cfg.get("preview_quality", 78)), optimize=True)
+    img.save(buf, "JPEG", quality=quality, optimize=True)
     # Encryption hides the content but not the length, and the same photo always
     # compresses to the same length. Round every file up to a 64KB step so a
     # locked picture cannot be matched by size. Bytes after a JPEG's end marker
@@ -1652,25 +1640,97 @@ def save_preview(url, session, cfg):
     return f"media/{name}"
 
 
+def save_preview(url, session, cfg):
+    """Fetch one picture and store it: {preview, size, full} or {}.
+
+    "preview" is what the feed shows. "full" is the big one, opened only when
+    somebody asks to see the post larger, and left out when the picture is no
+    bigger than the preview.
+    """
+    from PIL import Image
+
+    if not MEDIA_KEY:
+        raise RuntimeError("no media key - refusing to write an unlocked preview")
+
+    r = None
+    for address in dict.fromkeys((full_size(url), url)):
+        r = session.get(address, timeout=30, headers={"User-Agent": UA, "Referer": "https://x.com/"})
+        if r.ok and len(r.content) <= int(cfg.get("max_download_bytes", 12000000)):
+            break
+    else:
+        return {}
+
+    img = Image.open(io.BytesIO(r.content))
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    # One flat colour is the background of a text post, not a picture.
+    if all(hi - lo <= 8 for lo, hi in img.resize((32, 32)).getextrema()):
+        return {}
+
+    def fit(width, height):
+        k = min(1, width / img.width, height / img.height)
+        return img if k == 1 else img.resize(
+            (max(1, round(img.width * k)), max(1, round(img.height * k))), Image.LANCZOS)
+
+    # Keyed name, so it cannot be matched to an image address either.
+    stem = hmac.new(MEDIA_KEY, (url + "#2").encode(), hashlib.sha256).hexdigest()
+    small = fit(int(cfg.get("preview_max_width", 900)), 4000)
+    got = {"preview": lock_picture(small, stem[:20] + ".bin", int(cfg.get("preview_quality", 78))),
+           "size": [small.width, small.height]}
+    if img.width > small.width:
+        most = int(cfg.get("full_max", 2048))
+        got["full"] = lock_picture(fit(most, most), stem[20:40] + ".bin", int(cfg.get("full_quality", 88)))
+    return got
+
+
+PICTURE = ("preview", "size", "full", "hd")
+
+
+def take_picture(post, other):
+    """Give a post the picture another record of it already has stored."""
+    if not other.get("preview"):
+        return
+    same = facebook_media_id(post.get("images")) == facebook_media_id(other.get("images"))
+    if not post.get("preview") or (same and other.get("hd") and not post.get("hd")):
+        for k in PICTURE:
+            post.pop(k, None)
+            if other.get(k):
+                post[k] = other[k]
+
+
+def drop_picture(post):
+    for k in PICTURE:
+        post.pop(k, None)
+    post["preview"] = ""
+
+
 def download_previews(posts, session, cfg):
     if not cfg.get("download_previews", True):
         for p in posts:
             p.setdefault("preview", "")
         return
-    for post in posts:
+    # Pictures saved small before the full size was known about are fetched
+    # again, a few each run so that no run takes long.
+    again = int(cfg.get("sharpen_per_run", 40))
+    for post in sorted(posts, key=lambda p: p.get("published") or "", reverse=True):
+        old = {k: post[k] for k in PICTURE if post.get(k)}
         if post.get("preview"):
-            continue
-        post["preview"] = ""
+            if post.get("hd") or not post.get("images") or again <= 0:
+                continue
+            again -= 1
+        drop_picture(post)
         for url in post.get("images", []):
             if not url.startswith("http"):
                 continue
             try:
                 got = save_preview(url, session, cfg)
                 if got:
-                    post["preview"] = got
+                    post.update(got, hd=1)
                     break
             except Exception as exc:
                 vlog(f"preview failed for {url[:70]}: {exc}")
+        if not post["preview"]:
+            post.update(old)
 
 
 # --------------------------------------------------------------------------
@@ -1708,8 +1768,7 @@ def collapse_twins(items):
         if seen:
             winner["first_seen"] = min(seen)
         keep_counts(winner, loser)
-        if not winner.get("preview") and loser.get("preview"):
-            winner["preview"] = loser["preview"]
+        take_picture(winner, loser)
         best[key] = winner
     # Exact first (same post number), then the text fallback for posts whose
     # only permalink is a pfbid and so carries no number to match on.
@@ -1797,8 +1856,7 @@ def collapse_by_post_number(items):
         if seen:
             winner["first_seen"] = min(seen)
         keep_counts(winner, loser)
-        if not winner.get("preview") and loser.get("preview"):
-            winner["preview"] = loser["preview"]
+        take_picture(winner, loser)
         if not winner.get("images") and loser.get("images"):
             winner["images"] = loser["images"]
         best[key] = winner
@@ -1829,8 +1887,7 @@ def collapse_by_url(items):
         if seen:
             winner["first_seen"] = min(seen)
         keep_counts(winner, loser)
-        if not winner.get("preview") and loser.get("preview"):
-            winner["preview"] = loser["preview"]
+        take_picture(winner, loser)
         if not winner.get("images") and loser.get("images"):
             winner["images"] = loser["images"]
         best[url] = winner
@@ -1870,8 +1927,7 @@ def collapse_by_media(items):
         if seen:
             winner["first_seen"] = min(seen)
         keep_counts(winner, loser)
-        if not winner.get("preview") and loser.get("preview"):
-            winner["preview"] = loser["preview"]
+        take_picture(winner, loser)
         if not winner.get("text") and loser.get("text"):
             winner["text"] = loser["text"]
         best[key] = winner
@@ -1940,8 +1996,7 @@ def collapse_prefixes(items):
             if seen:
                 winner["first_seen"] = min(seen)
             keep_counts(winner, loser)
-            if not winner.get("preview") and loser.get("preview"):
-                winner["preview"] = loser["preview"]
+            take_picture(winner, loser)
             if not winner.get("images") and loser.get("images"):
                 winner["images"] = loser["images"]
             kept[kept.index(match)] = winner
@@ -2044,11 +2099,13 @@ def set_right(existing, fresh):
         if len(pics) != len(p.get("images") or []):
             p["images"] = pics
             if not pics:
-                p["preview"] = ""
+                drop_picture(p)
         true = now_known.get(((p.get("handle") or "").lower(), p.get("published")))
         if true is not None and p.get("published_exact") \
                 and facebook_media_id(true.get("images")) != facebook_media_id(p.get("images")):
-            p["images"], p["preview"] = list(true.get("images") or []), true.get("preview") or ""
+            drop_picture(p)
+            p["images"] = list(true.get("images") or [])
+            take_picture(p, true)
         first = min((w[0] for w in (p.get("counts") or {}).get("was") or []), default=None)
         born = count_minute({"at": p.get("published")}) if p.get("published_exact") else None
         if first is not None and born is not None and first < born - 2:
@@ -2068,7 +2125,8 @@ def merge(existing, fresh, cfg):
             # artwork folder, never from the page's uploads.
             pics = p.get("images") or []
             if pics and drop_hidden(p.get("text")) != p.get("text") and all("/t39.10873-6/" in u for u in pics):
-                p["images"], p["preview"] = [], ""
+                p["images"] = []
+                drop_picture(p)
             p["text"] = cleaned
     by_id = {p["id"]: p for p in existing}
     stamp = iso(now_utc())
@@ -2082,7 +2140,8 @@ def merge(existing, fresh, cfg):
         if old:
             post["first_seen"] = old.get("first_seen", stamp)
             post["published"] = post.get("published") or old.get("published", "")
-            post["preview"] = post.get("preview") or old.get("preview", "")
+            take_picture(post, old)
+            post.setdefault("preview", "")
             keep_counts(post, old)
             by_id[post["id"]] = post
         else:
@@ -2108,7 +2167,7 @@ def merge(existing, fresh, cfg):
 def prune_media(items):
     if not MEDIA_DIR.exists():
         return 0
-    keep = {Path(p["preview"]).name for p in items if p.get("preview")}
+    keep = {Path(p[k]).name for p in items for k in ("preview", "full") if p.get(k)}
     removed = 0
     for f in MEDIA_DIR.iterdir():
         if f.is_file() and f.name not in keep:
@@ -2356,13 +2415,17 @@ def merge_parts(args):
     # Facebook signs picture addresses anew on every view, so the same photo
     # looked new each run and was fetched and stored all over again.
     set_right(previous.get("items", []), fresh)
-    have = {p["id"]: p["preview"] for p in previous.get("items", [])
-            if p.get("preview") and p.get("images")}
+    have = {}
+    for p in previous.get("items", []):
+        if p.get("preview") and p.get("images"):
+            have[p["id"]] = p
+            if p.get("published_exact"):        # the same post can come back under another id
+                have[(p.get("handle"), p["published"])] = p
     for p in fresh:
-        if not p.get("preview") and p["id"] in have:
-            p["preview"] = have[p["id"]]
+        old = have.get(p["id"]) or have.get((p.get("handle"), p.get("published")))
+        if old and not different_posts(p, old):
+            take_picture(p, old)
     media_key = use_media_key(previous)
-    STORED.update((load_json(CLOUD_STATE, {}) or {}).get("media", []))
     if fresh:
         download_previews(fresh, session, cfg)
 
@@ -2394,6 +2457,7 @@ def merge_parts(args):
         f"{len(items)} in feed, {ok_count}/{len(status)} sources ok"
         f"{f', {removed} stale preview(s) removed' if removed else ''}.")
     # How many, never the numbers: a post could be looked up by its counts.
+    log(f"Sharp pictures: {sum(1 for p in items if p.get('hd'))} of {sum(1 for p in items if p.get('preview'))}")
     log(f"Numbers: {sum(1 for p in fresh if p.get('counts'))} of {len(fresh)} scraped posts, "
         f"{len({p['handle'] for p in fresh if p.get('counts')})} of {ok_count} pages")
     if ok_count == 0 and not items:
