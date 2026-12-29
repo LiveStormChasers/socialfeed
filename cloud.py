@@ -12,9 +12,11 @@ This output is public: print counts and status codes, never contents.
 """
 
 import json
+import math
 import os
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -61,6 +63,42 @@ def call(method, path, data=None, headers=None):
     raise RuntimeError(f"{method} {path.split('/')[0]} failed: {last}")
 
 
+def minutes_since(stamp, now):
+    try:
+        return (now - datetime.fromisoformat((stamp or "").replace("Z", "+00:00")).timestamp()) / 60
+    except ValueError:
+        return None
+
+
+def ordinary(p):
+    return any(k in (p.get("url") or "") for k in ("/posts/", "permalink.php"))
+
+
+def look_back(items, turn, now=None):
+    """For each page, one post from the last day whose numbers have gone old.
+
+    A page's list holds its last ten posts, and Facebook leaves a few out of it
+    for no visible reason, so those stopped counting. The longest unread come
+    first, more so when they were being shared. The turn moves down the first
+    three, so that one that no longer opens cannot hold up the others.
+    """
+    now, waiting = now or time.time(), {}
+    for p in items:
+        age, read = minutes_since(p.get("published"), now), minutes_since((p.get("counts") or {}).get("at"), now)
+        if not ordinary(p) or not p.get("published_exact") or age is None or not 30 < age < 24 * 60:
+            continue
+        read = age if read is None else read
+        if read > 45:
+            score = read * math.log2(2 + ((p.get("counts") or {}).get("shares") or 0))
+            waiting.setdefault(p["handle"].lower(), []).append((score, p["url"], p["published"]))
+    out = {}
+    for handle, rows in waiting.items():
+        rows.sort(reverse=True)
+        _, url, published = rows[turn % min(3, len(rows))]
+        out[handle] = {"url": url, "published": published}
+    return out
+
+
 def sources():
     r = call("GET", "sources.json")
     if r.status_code == 200:
@@ -71,13 +109,18 @@ def sources():
     # One ordinary post per page, for when a page's newest is a reel.
     try:
         r = call("GET", "feed.json")
-        known = {}
+        known, back = {}, {}
         if r.status_code == 200:
-            for p in sorted(r.json()["items"], key=lambda p: p.get("sort_time", "")):
-                if any(k in (p.get("url") or "") for k in ("/posts/", "permalink.php")):
+            items = r.json()["items"]
+            for p in sorted(items, key=lambda p: p.get("sort_time", "")):
+                if ordinary(p):
                     known[p["handle"].lower()] = p["url"]
-        RECENT.write_text(json.dumps(known))
-        print(f"recent posts: known for {len(known)} page(s)")
+            # Every other run, so the newest ten are never more than two runs old.
+            turn = int(os.environ.get("GITHUB_RUN_NUMBER") or 0)
+            if turn % 2 == 0:
+                back = look_back(items, turn // 2)
+        RECENT.write_text(json.dumps({**known, "#back": back}))
+        print(f"recent posts: known for {len(known)} page(s), {len(back)} to look back at")
     except (RuntimeError, ValueError, KeyError) as exc:
         print(f"recent posts: not loaded ({type(exc).__name__})")
 

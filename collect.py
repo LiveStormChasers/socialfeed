@@ -930,7 +930,7 @@ FB_HEADERS = {
 }
 
 
-def fetch_fb_post_page(url, handle, label, limit, session):
+def fetch_fb_post_page(url, handle, label, limit, session, asked=""):
     """Route 2: one post's own page, which carries the page's last ten or so.
 
     A page's front door shows a logged-out visitor one post. A post's own page
@@ -976,7 +976,18 @@ def fetch_fb_post_page(url, handle, label, limit, session):
              if v.get("owner") == owner and v.get("created")]
     posts = [p for p in posts if p["text"] or p["images"] or p["has_video"]]
     posts.sort(key=lambda p: p.get("published") or "", reverse=True)
+    if asked:
+        # The older post this page was opened for comes along, wherever it falls.
+        old = [p for p in posts if p.get("published") == asked]
+        if not old:
+            raise RuntimeError("the older post did not open")
+        return posts[:limit] + [p for p in old if p not in posts[:limit]]
     return posts[:limit]
+
+
+def look_back_at(handle):
+    """An older post of this page's whose numbers have gone old, or {}."""
+    return ((load_json(RECENT_PATH, {}) or {}).get("#back") or {}).get(handle.lower()) or {}
 
 
 def open_post_url(posts, handle):
@@ -1487,8 +1498,14 @@ def collect_facebook(handle, label, limit, cfg, session, secrets, budget=None):
             log("  ! three pages in a row came back stripped - Facebook is "
                 "throttling this runner; stopping Facebook for this run")
 
-    deep = False
-    if not budget.get("throttled") and len(posts) < limit:
+    deep, back = False, look_back_at(handle)
+    if back and not budget.get("throttled") and len(posts) < limit:
+        if posts:
+            time.sleep(random.uniform(1.0, 2.5))
+        absorb("look back", lambda: fetch_fb_post_page(
+            plain_post_url(back["url"]), handle, label, limit, session, back["published"]))
+        deep = notes[-1].startswith("look back: +")
+    if not deep and not budget.get("throttled") and len(posts) < limit:
         opened = open_post_url(posts, handle)
         if opened:
             if posts:
@@ -1529,7 +1546,7 @@ def collect_facebook(handle, label, limit, cfg, session, secrets, budget=None):
                                           secrets["fb_cookies"], cfg))
 
     posts.sort(key=lambda p: p.get("published") or "", reverse=True)
-    posts = posts[:limit]
+    posts = posts[:limit] + [p for p in posts[limit:] if back and p.get("published") == back["published"]]
 
     if posts:
         log(f"  {src_tag('facebook', handle)}: {len(posts)} post(s) [{'; '.join(notes)}]")
