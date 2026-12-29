@@ -79,8 +79,9 @@ def look_back(items, turn, now=None):
 
     A page's list holds its last ten posts, and Facebook leaves a few out of it
     for no visible reason, so those stopped counting. The longest unread come
-    first, more so when they were being shared. The turn moves down the first
-    three, so that one that no longer opens cannot hold up the others.
+    first, more so when they were being shared, when they are recent, and most
+    of all when they were dropped soon after going up. The turn moves down the
+    first three, so that one that no longer opens cannot hold up the others.
     """
     now, waiting = now or time.time(), {}
     for p in items:
@@ -90,6 +91,7 @@ def look_back(items, turn, now=None):
         read = age if read is None else read
         if read > 45:
             score = read * math.log2(2 + ((p.get("counts") or {}).get("shares") or 0))
+            score *= (1 - age / (24 * 60)) * (4 if age - read < 90 else 1)
             waiting.setdefault(p["handle"].lower(), []).append((score, p["url"], p["published"]))
     out = {}
     for handle, rows in waiting.items():
@@ -115,10 +117,9 @@ def sources():
             for p in sorted(items, key=lambda p: p.get("sort_time", "")):
                 if ordinary(p):
                     known[p["handle"].lower()] = p["url"]
-            # Every other run, so the newest ten are never more than two runs old.
-            turn = int(os.environ.get("GITHUB_RUN_NUMBER") or 0)
-            if turn % 2 == 0:
-                back = look_back(items, turn // 2)
+            # An older post's own page still lists the newest ten, so this
+            # takes the place of opening the newest and costs no extra request.
+            back = look_back(items, int(os.environ.get("GITHUB_RUN_NUMBER") or 0))
         RECENT.write_text(json.dumps({**known, "#back": back}))
         print(f"recent posts: known for {len(known)} page(s), {len(back)} to look back at")
     except (RuntimeError, ValueError, KeyError) as exc:
