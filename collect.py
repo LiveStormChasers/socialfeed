@@ -1059,15 +1059,20 @@ def fetch_missed_reels(handle, label, posts, session, most=2):
         raise RuntimeError(f"HTTP {r.status_code}")
     listed = reels_listed(script_payloads(r.text))
     held = list(((load_json(RECENT_PATH, {}) or {}).get("#times") or {}).get(handle.lower()) or [])
-    held += [p["published"] for p in posts if p.get("handle") == handle and p.get("published")]
-    have = set()
+    for p in posts:
+        if p.get("handle") == handle and p.get("published"):
+            held += [p["published"], *re.findall(r"\d{9,}", p.get("url") or "")]
+    have, ids = set(), {t for t in held if t.isdigit()}
     for t in held:
+        if t in ids:
+            continue
         try:
             have.add(int(datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()))
         except ValueError:
             continue
     now = now_utc().timestamp()
     missed = [v for v in listed if now - v["created"] < 86400
+              and v["video"] not in ids and v["post"] not in ids
               and not any(v["created"] + d in have for d in (-2, -1, 0, 1, 2))]
     got = []
     for v in missed[:most]:

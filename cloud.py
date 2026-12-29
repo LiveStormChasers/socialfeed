@@ -14,6 +14,7 @@ This output is public: print counts and status codes, never contents.
 import json
 import math
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -118,7 +119,10 @@ def sources():
                 if ordinary(p):
                     known[p["handle"].lower()] = p["url"]
                 if p.get("published_exact") and (minutes_since(p.get("published"), time.time()) or 9999) < 1560:
-                    times.setdefault(p["handle"].lower(), []).append(p["published"])
+                    # The time, and the numbers in the link: a reel can carry
+                    # one time in a page's list and another on its Reels tab.
+                    times.setdefault(p["handle"].lower(), []).extend(
+                        [p["published"], *re.findall(r"\d{9,}", p.get("url") or "")])
             # An older post's own page still lists the newest ten, so this
             # takes the place of opening the newest and costs no extra request.
             back = look_back(items, int(os.environ.get("GITHUB_RUN_NUMBER") or 0))
