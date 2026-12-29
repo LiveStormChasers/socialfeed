@@ -1345,7 +1345,7 @@ def _lb(i, age, read, shares=1, h="Pg", url=None):
             "counts": {"shares": shares, "at": C.iso(C.now_utc() - timedelta(minutes=read))}}
 _li = [_lb(1, 20, 5), _lb(2, 300, 10), _lb(3, 560, 550, 4), _lb(4, 400, 160, 1400), _lb(5, 3000, 2900, 900), _lb(6, 500, 60, 1), _lb(7, 500, 480, url="https://www.facebook.com/reel/123456")]
 _b = [CL.look_back(_li, t).get("pg", {}).get("url", "")[-1:] for t in range(4)]
-check("the ones to look back at: stuck or spreading, under a day old, never a reel, in turn", _b == ["4", "3", "6", "4"], str(_b))
+check("the ones to look back at: stuck or spreading, under a day old, never a reel, in turn; dropped early goes first", _b == ["3", "4", "6", "3"], str(_b))
 check("nothing old, nothing to look back at", CL.look_back(_li[:2], 0) == {})
 _sv = (C.fetch_fb_public_html, C.fetch_fb_post_page, C.fetch_with_browser, C.RECENT_PATH, C.time.sleep); C.time.sleep = lambda *_: None
 C.RECENT_PATH = Path(tempfile.mkdtemp()) / "r.json"
