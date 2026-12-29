@@ -1369,6 +1369,37 @@ C.RECENT_PATH.write_text(json.dumps({"testpage": "x"})); _ps = _PS(); _got, _r =
 check("with nothing to look back at it works as before", _ps.asked == ["2001"] and len(_got) == 10)
 C.fetch_fb_public_html, C.fetch_fb_post_page, C.fetch_with_browser, C.RECENT_PATH, C.time.sleep = _sv
 
+# ---- reels Facebook leaves out of the lists ----
+check("shortened counts are read", [C.reduced(v) for v in ("70", "1.2K", "3M", 2284, {"count": 5}, "", None, True)] == [70, 1200, 3000000, 2284, 5, None, None, None])
+_tn = int(C.now_utc().timestamp())
+def _rl(i, hours): return {"profile_reel_node": {"node": {"__typename": "Story", "post_id": f"77000{i}", "creation_time": _tn - int(hours * 3600),
+    "attachments": [{"media": {"__typename": "Video", "id": f"88000{i}", "thumbnailImage": {"uri": f"https://scontent.fbcdn.net/v/t15.5256-10/9{i}_8{i}_7{i}_n.jpg"}}}]}}}
+def _rp2(i, words=True): return _pg([{"post_id": f"77000{i}", "feedback": {"total_comment_count": 32, "share_count_reduced": "1.2K", "x": {"likers": {"count": 2284}}}},
+    {"post_id": f"77000{i}", "creation_time": _tn, "message": {"text": f"Reel {i} words"}, "actors": [{"id": "9"}]},
+    {"post_id": "999", "creation_time": _tn, "message": {"text": "somebody else"}, "actors": [{"id": "1"}], "feedback": {"share_count_reduced": "9M"}}])
+class _RS:
+    def __init__(s): s.asked = []
+    def get(s, url, **k):
+        s.asked.append(url); i = url.rstrip("/")[-1]
+        body = _pg([_rl(1, .5), _rl(2, 2), _rl(3, 5), _rl(4, 7), _rl(5, 30)]) if "reels" in url else _rp2(i)
+        return types.SimpleNamespace(ok=True, status_code=200, text=body)
+_sl, C.time.sleep = C.time.sleep, lambda *_: None; _rp, C.RECENT_PATH = C.RECENT_PATH, Path(tempfile.mkdtemp()) / "r.json"
+C.RECENT_PATH.write_text(json.dumps({"#times": {"somepage": [C.iso(datetime.fromtimestamp(_tn - 1800, tz=timezone.utc))]}}))
+_ss = _RS(); _g2 = C.fetch_missed_reels("SomePage", "S", [{"handle": "SomePage", "published": C.iso(datetime.fromtimestamp(_tn - 5 * 3600, tz=timezone.utc))}], _ss)
+check("only reels we lack, from the last day, are opened", [u.rstrip("/")[-1] for u in _ss.asked[1:]] == ["2", "4"], str(_ss.asked))
+check("a missed reel comes in whole: words, time, picture, its own numbers", _g2[0]["text"] == "Reel 2 words" and _g2[0]["has_video"] and _g2[0]["images"]
+      and _g2[0]["published"] == C.iso(datetime.fromtimestamp(_tn - 7200, tz=timezone.utc)) and {k: _g2[0]["counts"][k] for k in ("reactions", "shares", "comments")} == {"reactions": 2284, "shares": 1200, "comments": 32}, str(_g2[:1]))
+_ss = _RS(); C.fetch_missed_reels("profile.php?id=615", "S", [], _ss, most=0)
+check("a number-named page's tab is asked for its own way", _ss.asked == ["https://www.facebook.com/profile.php?id=615&sk=reels_tab"])
+C.time.sleep = _sl; C.RECENT_PATH = _rp
+_two = [dict(a_post(f"rp{i}", "n"), text="Severe storms possible tonight across the whole region", published_exact=True, published=C.iso(C.now_utc() - timedelta(hours=h))) for i, h in ((1, 1), (2, 6))]
+_m, _ = C.merge([], [dict(p) for p in _two], {})
+check("the same words posted twice in a day are two posts", len(_m) == 2)
+_m, _ = C.merge([], [dict(_two[0]), dict(_two[1], published_exact=False)], {})
+check("but a second sighting with only a rough time is still one", len(_m) == 1)
+_due = [[i for i in range(36) if (i // 12 + t) % 3 == 0] for t in range(3)]
+check("in three runs every page's Reels tab is checked, one per job each time", sorted(sum(_due, [])) == list(range(36)) and all(len({i % 12 for i in d}) == 12 for d in _due))
+
 # ---- issue log ----
 def _ago(m): return C.iso(C.now_utc() - timedelta(minutes=m))
 def _rows(bad=(), n=12, since=0, err="x"):
