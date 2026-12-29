@@ -111,16 +111,18 @@ def sources():
     # One ordinary post per page, for when a page's newest is a reel.
     try:
         r = call("GET", "feed.json")
-        known, back = {}, {}
+        known, back, times = {}, {}, {}
         if r.status_code == 200:
             items = r.json()["items"]
             for p in sorted(items, key=lambda p: p.get("sort_time", "")):
                 if ordinary(p):
                     known[p["handle"].lower()] = p["url"]
+                if p.get("published_exact") and (minutes_since(p.get("published"), time.time()) or 9999) < 1560:
+                    times.setdefault(p["handle"].lower(), []).append(p["published"])
             # An older post's own page still lists the newest ten, so this
             # takes the place of opening the newest and costs no extra request.
             back = look_back(items, int(os.environ.get("GITHUB_RUN_NUMBER") or 0))
-        RECENT.write_text(json.dumps({**known, "#back": back}))
+        RECENT.write_text(json.dumps({**known, "#back": back, "#times": times}))
         print(f"recent posts: known for {len(known)} page(s), {len(back)} to look back at")
     except (RuntimeError, ValueError, KeyError) as exc:
         print(f"recent posts: not loaded ({type(exc).__name__})")

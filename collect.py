@@ -985,6 +985,106 @@ def fetch_fb_post_page(url, handle, label, limit, session, asked=""):
     return posts[:limit]
 
 
+def reduced(v):
+    """A count as a reel's page writes it: "70", "1.2K", 2284. None = not given."""
+    if isinstance(v, str):
+        m = re.fullmatch(r"([\d.,]+)\s*([KMB]?)", v.strip(), re.I)
+        if not m:
+            return None
+        try:
+            return round(float(m.group(1).replace(",", "")) * {"": 1, "K": 1e3, "M": 1e6, "B": 1e9}[m.group(2).upper()])
+        except ValueError:
+            return None
+    return whole(v)
+
+
+def reels_listed(payloads):
+    """The reels on a page's Reels tab: [{post, video, created, picture}]."""
+    out = {}
+    for payload in payloads:
+        for n in walk_json(payload):
+            shell = n.get("profile_reel_node") if isinstance(n, dict) else None
+            node = shell.get("node") if isinstance(shell, dict) else None
+            if not isinstance(node, dict) or not node.get("post_id") or not node.get("creation_time"):
+                continue
+            media = next((m.get("media") for m in node.get("attachments") or []
+                          if isinstance(m, dict) and isinstance(m.get("media"), dict)), {})
+            thumb = media.get("thumbnailImage")
+            picture = (thumb.get("uri") if isinstance(thumb, dict) else "") or media.get("first_frame_thumbnail") or ""
+            if media.get("id"):
+                out[str(node["post_id"])] = {"post": str(node["post_id"]), "video": str(media["id"]),
+                                             "created": int(node["creation_time"]), "picture": picture}
+    return sorted(out.values(), key=lambda v: v["created"], reverse=True)
+
+
+def read_reel(payloads, post):
+    """One reel's words and numbers off its own page, or None if not there."""
+    slot, counts = {}, {}
+    for payload in payloads:
+        for n in walk_json(payload):
+            if not isinstance(n, dict) or str(n.get("post_id") or "") != post:
+                continue
+            slot.setdefault("seen", True)
+            part = fragment_payload(n)
+            for k in ("text", "created", "owner"):
+                if part.get(k):
+                    slot.setdefault(k, part[k])
+            for f in walk_json(n):
+                if not isinstance(f, dict):
+                    continue
+                for k, v in (("reactions", f.get("likers") or f.get("unified_reactors")),
+                             ("shares", f.get("share_count_reduced")), ("comments", f.get("total_comment_count"))):
+                    v = reduced(v) if v is not None else None
+                    if v is not None:
+                        counts.setdefault(k, v)
+    if not slot:
+        return None
+    if counts:
+        slot["counts"] = counts
+    return slot
+
+
+def fetch_missed_reels(handle, label, posts, session, most=2):
+    """Reels from the last day that neither of the other routes showed.
+
+    A page's front shows one post and its list of ten leaves some reels out,
+    so a few never arrived. The Reels tab has them all with exact times. Only
+    the ones the feed does not hold are opened, at most two a turn.
+    """
+    m = re.search(r"profile\.php\?id=(\d+)", handle)
+    tab = f"https://www.facebook.com/profile.php?id={m.group(1)}&sk=reels_tab" if m \
+        else f"https://www.facebook.com/{handle}/reels/"
+    r = session.get(tab, timeout=45, headers=FB_HEADERS)
+    if not r.ok:
+        raise RuntimeError(f"HTTP {r.status_code}")
+    listed = reels_listed(script_payloads(r.text))
+    held = list(((load_json(RECENT_PATH, {}) or {}).get("#times") or {}).get(handle.lower()) or [])
+    held += [p["published"] for p in posts if p.get("handle") == handle and p.get("published")]
+    have = set()
+    for t in held:
+        try:
+            have.add(int(datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()))
+        except ValueError:
+            continue
+    now = now_utc().timestamp()
+    missed = [v for v in listed if now - v["created"] < 86400
+              and not any(v["created"] + d in have for d in (-2, -1, 0, 1, 2))]
+    got = []
+    for v in missed[:most]:
+        time.sleep(random.uniform(1.5, 3.5))
+        url = f"https://www.facebook.com/reel/{v['video']}/"
+        page = session.get(url, timeout=45, headers=FB_HEADERS)
+        slot = read_reel(script_payloads(page.text), v["post"]) if page.ok else None
+        if slot is None:
+            continue
+        slot.update(created=v["created"], url=url, images=own_pictures([v["picture"]] if v["picture"] else []))
+        post = normalise_fb_post(v["post"], slot, handle, label)
+        post["has_video"] = True
+        got.append(post)
+    log(f"  {src_tag('facebook', handle)}: reels tab, {len(listed)} listed, {len(missed)} missed, {len(got)} brought in")
+    return got
+
+
 def look_back_at(handle):
     """An older post of this page's whose numbers have gone old, or {}."""
     return ((load_json(RECENT_PATH, {}) or {}).get("#back") or {}).get(handle.lower()) or {}
@@ -2001,7 +2101,9 @@ def collapse_prefixes(items):
                 cut_off = (looks_truncated(shorter.get("text"))
                            and min(len(body), len(kbody)) >= TRUNCATED_MIN)
                 prefix = is_prefix and (long_enough or cut_off)
-                if (same or prefix) and within_a_day(p, k):
+                # Two exact times apart are two posts, however alike the words:
+                # pages do run the same line again a few hours later.
+                if (same or prefix) and within_a_day(p, k) and not different_posts(p, k):
                     match = k
                     break
             if match is None:
@@ -2528,6 +2630,14 @@ def run(args):
     start = previous.get("order_cursor")
     if start is None:
         start = int(os.environ.get("GITHUB_RUN_NUMBER") or 0) * step
+    # Whose Reels tab to check this time: one page per job, a different one each
+    # run. Jobs hold pages a whole number of jobs apart, so counting in jobs
+    # gives every job exactly one.
+    per = max(1, int(getattr(args, "shards", 1) or 1))
+    turns = -(-len(sources) // per)
+    turn = int(os.environ.get("GITHUB_RUN_NUMBER") or 0)
+    reels_due = {s["handle"] for i, s in enumerate(sources)
+                 if s.get("platform", "").lower() == "facebook" and (i // per + turn) % turns == 0}
     sources, cursor = rotate_sources(sources, start,
                                      cfg.get("rotate_by", 6))
     log(f"Run order starts at {src_tag(sources[0].get('platform'), sources[0].get('handle'))}")
@@ -2576,6 +2686,15 @@ def run(args):
             nxt = sources[n + 1].get("platform", "").lower()
             if not (budget.get("throttled") and nxt == "facebook"):
                 time.sleep(random.uniform(3.0, 7.0))
+
+    # Last, once every page has had its turn: it must never cost a page its posts.
+    for src in sources if shards > 1 else []:
+        if src["handle"] in reels_due and not budget.get("throttled"):
+            time.sleep(random.uniform(2.0, 5.0))
+            try:
+                fresh.extend(fetch_missed_reels(src["handle"], src.get("label") or src["handle"], fresh, session))
+            except Exception as exc:
+                log(f"  {src_tag('facebook', src['handle'])}: reels tab not read ({type(exc).__name__})")
 
     # A shard's job ends here: hand the raw catch to the merge job, which owns
     # feed.json. Shards must never write it - five jobs committing the same
