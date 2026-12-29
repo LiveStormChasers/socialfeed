@@ -1391,6 +1391,12 @@ check("a missed reel comes in whole: words, time, picture, its own numbers", _g2
       and _g2[0]["published"] == C.iso(datetime.fromtimestamp(_tn - 7200, tz=timezone.utc)) and {k: _g2[0]["counts"][k] for k in ("reactions", "shares", "comments")} == {"reactions": 2284, "shares": 1200, "comments": 32}, str(_g2[:1]))
 _ss = _RS(); C.fetch_missed_reels("profile.php?id=615", "S", [], _ss, most=0)
 check("a number-named page's tab is asked for its own way", _ss.asked == ["https://www.facebook.com/profile.php?id=615&sk=reels_tab"])
+C.RECENT_PATH.write_text(json.dumps({"#times": {"somepage": ["880002000", "770004000"]}}))
+_oi = globals()["_rl"]
+def _rl(i, hours):
+    n = _oi(i, hours); q = n["profile_reel_node"]["node"]; q["post_id"] += "000"; q["attachments"][0]["media"]["id"] += "000"; return n
+_ss = _RS(); C.fetch_missed_reels("SomePage", "S", [{"handle": "SomePage", "published": "2026-01-01T00:00:00Z", "url": "https://www.facebook.com/reel/880001000/"}], _ss)
+check("one we hold under another time is known by its number", [u for u in _ss.asked[1:]] == ["https://www.facebook.com/reel/880003000/"], str(_ss.asked))
 C.time.sleep = _sl; C.RECENT_PATH = _rp
 _two = [dict(a_post(f"rp{i}", "n"), text="Severe storms possible tonight across the whole region", published_exact=True, published=C.iso(C.now_utc() - timedelta(hours=h))) for i, h in ((1, 1), (2, 6))]
 _m, _ = C.merge([], [dict(p) for p in _two], {})
