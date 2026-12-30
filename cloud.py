@@ -153,8 +153,8 @@ def push():
     feed = json.loads(FEED.read_text(encoding="utf-8"))
     # Pictures first, so the feed never points at one that is not there yet.
     have, sent = set(state["media"]), 0
-    for name in sorted({Path(i[k]).name for i in feed["items"]
-                        for k in ("preview", "full") if i.get(k)}):
+    for name in sorted({Path(rec[k]).name for i in feed["items"] for rec in [i, *(i.get("more") or [])]
+                        for k in ("preview", "full") if rec.get(k)}):
         if name in have or not (MEDIA / name).is_file():
             continue
         call("PUT", f"media/{name}", (MEDIA / name).read_bytes())

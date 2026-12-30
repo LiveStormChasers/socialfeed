@@ -611,8 +611,18 @@ def own_parts(node):
             stack.extend(reversed(n))
 
 
+MOST_PHOTOS = 10
+
+
 def own_pictures(urls):
-    return [u for u in urls or [] if not ARTWORK.search(str(u))]
+    """The post's own photos, each once: Facebook lists every one at two sizes."""
+    seen, out = set(), []
+    for u in urls or []:
+        key = facebook_media_id([u]) or str(u)
+        if key not in seen and not ARTWORK.search(str(u)):
+            seen.add(key)
+            out.append(u)
+    return out
 
 
 def deep_collect(node, want_keys, limit=24):
@@ -761,6 +771,10 @@ def fragment_payload(node):
             out["images"] = imgs
         if vids:
             out["videos"] = vids
+        # An album lists only its first few; the count says how many there are.
+        total = max((whole(n.get("all_subattachments")) or 0 for n in own_parts(node)), default=0)
+        if total > 1:
+            out["photos"] = total
         counts = post_counts(node)
         if counts:
             out["counts"] = counts
@@ -794,7 +808,7 @@ def harvest_fb_posts(node, found=None):
         if not part:
             continue
         slot = found.setdefault(key, {})
-        for field in ("text", "created", "url", "counts", "owner"):
+        for field in ("text", "created", "url", "counts", "owner", "photos"):
             if field in part and field not in slot:
                 slot[field] = part[field]
         for field in ("images", "videos"):
@@ -846,7 +860,7 @@ def normalise_fb_post(key, slot, handle, label):
     if slot.get("created"):
         ts = datetime.fromtimestamp(slot["created"], tz=timezone.utc)
 
-    images = (slot.get("images") or [])[:4]
+    images = own_pictures(slot.get("images"))[:MOST_PHOTOS]
     videos = slot.get("videos") or []
 
     # Identity must not depend on which URL form Facebook served: the same post
@@ -890,6 +904,8 @@ def normalise_fb_post(key, slot, handle, label):
     }
     if slot.get("counts"):
         post["counts"] = {**slot["counts"], "at": iso(now_utc())}
+    if (slot.get("photos") or 0) > len(images) > 1:
+        post["photos"] = slot["photos"]
     post["sure"] = True         # read from the page's data; merge() takes this off
     return post
 
@@ -1805,7 +1821,15 @@ def save_preview(url, session, cfg):
     return got
 
 
-PICTURE = ("preview", "size", "full", "hd")
+# "more" is the rest of the photos, in order: [{id, preview, size, full}].
+# "lead" is there only when "preview" is not the first photo listed.
+PICTURE = ("preview", "size", "full", "hd", "lead", "more")
+
+
+def stored_names(items):
+    """The file names of every picture the feed points at."""
+    return {Path(rec[k]).name for p in items for rec in [p, *(p.get("more") or [])]
+            for k in ("preview", "full") if rec.get(k)}
 
 
 def take_picture(post, other):
@@ -1818,6 +1842,8 @@ def take_picture(post, other):
             post.pop(k, None)
             if other.get(k):
                 post[k] = other[k]
+    elif same and len(other.get("more") or []) > len(post.get("more") or []) < len(own_pictures(post.get("images"))) - 1:
+        post["more"] = other["more"]
 
 
 def drop_picture(post):
@@ -1848,11 +1874,47 @@ def download_previews(posts, session, cfg):
                 got = save_preview(url, session, cfg)
                 if got:
                     post.update(got, hd=1)
+                    if url != post["images"][0]:
+                        post["lead"] = facebook_media_id([url])
                     break
             except Exception as exc:
                 vlog(f"preview failed for {url[:70]}: {exc}")
         if not post["preview"]:
             post.update(old)
+        elif old.get("more"):
+            post["more"] = old["more"]
+    download_more(posts, session, cfg)
+
+
+def download_more(posts, session, cfg):
+    """The second photo onwards. Ones already stored are kept, not fetched."""
+    left = int(cfg.get("more_per_run", 60))
+    for post in sorted(posts, key=lambda p: p.get("published") or "", reverse=True):
+        if (post.get("platform") or "").lower() != "facebook" or not post.get("preview"):
+            continue
+        urls = own_pictures(post.get("images"))
+        lead = post.get("lead") or facebook_media_id(urls[:1])
+        have = {m["id"]: m for m in post.get("more") or []}
+        if not post.get("sure") and len(have) >= len(urls):
+            continue                        # read off the screen, which can miss some
+        more = []
+        for url in urls[:MOST_PHOTOS]:
+            mid = facebook_media_id([url])
+            if not mid or mid == lead:
+                continue
+            if mid not in have and left > 0:
+                left -= 1
+                try:
+                    got = save_preview(url, session, cfg)
+                    if got:
+                        have[mid] = {"id": mid, **got}
+                except Exception as exc:
+                    vlog(f"photo failed for {url[:70]}: {exc}")
+            if mid in have:
+                more.append(have[mid])
+        post.pop("more", None)
+        if more:
+            post["more"] = more
 
 
 # --------------------------------------------------------------------------
@@ -2291,7 +2353,7 @@ def merge(existing, fresh, cfg):
 def prune_media(items):
     if not MEDIA_DIR.exists():
         return 0
-    keep = {Path(p[k]).name for p in items for k in ("preview", "full") if p.get(k)}
+    keep = stored_names(items)
     removed = 0
     for f in MEDIA_DIR.iterdir():
         if f.is_file() and f.name not in keep:
@@ -2582,6 +2644,7 @@ def merge_parts(args):
         f"{f', {removed} stale preview(s) removed' if removed else ''}.")
     # How many, never the numbers: a post could be looked up by its counts.
     log(f"Sharp pictures: {sum(1 for p in items if p.get('hd'))} of {sum(1 for p in items if p.get('preview'))}")
+    log(f"Albums: {sum(1 for p in items if p.get('more'))} post(s), {sum(len(p.get('more') or []) for p in items)} further photo(s)")
     log(f"Numbers: {sum(1 for p in fresh if p.get('counts'))} of {len(fresh)} scraped posts, "
         f"{len({p['handle'] for p in fresh if p.get('counts')})} of {ok_count} pages")
     if ok_count == 0 and not items:
