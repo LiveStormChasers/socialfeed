@@ -1240,7 +1240,7 @@ _m, _ = C.merge([dict(_sharp)], [dict(_sm(1), id="s2", preview="")], {})
 check("and stays when the post is read again", _m[0]["full"] == "media/big.bin" and _m[0]["hd"] == 1)
 
 # ---- every photo of a post ----
-def _ph(i, big=False): return _u.replace("1_2_3", f"70000{i}_800000{i}_900000{i}").replace("s640x640", "s1638x2048" if big else "s640x640")
+def _ph(i, big=False, base=_u): return base.replace("1_2_3", f"70000{i}_800000{i}_900000{i}").replace("s640x640", "s1638x2048" if big else "s640x640")
 def _album(n, ids, total=None, mins=5):
     st = {"post_id": str(n), "creation_time": int((C.now_utc() - timedelta(minutes=mins)).timestamp()), "actors": [{"id": "9"}],
           "wwwURL": f"https://www.facebook.com/testpage/posts/pfbid0album{n}", "message": {"text": f"album {n}"}, "comet_sections": {}}
@@ -1381,6 +1381,14 @@ _li = [_lb(1, 20, 5), _lb(2, 300, 10), _lb(3, 560, 550, 4), _lb(4, 400, 160, 140
 _b = [CL.look_back(_li, t).get("pg", {}).get("url", "")[-1:] for t in range(4)]
 check("the ones to look back at: stuck or spreading, under a day old, never a reel, in turn; dropped early goes first", _b == ["3", "4", "6", "3"], str(_b))
 check("nothing old, nothing to look back at", CL.look_back(_li[:2], 0) == {})
+def _sh(n, hours, **k):
+    t = C.iso(C.now_utc() - timedelta(hours=hours))
+    return dict(platform="facebook", handle="pg", url=f"https://www.facebook.com/pg/posts/{n}", published=t, published_exact=True,
+                images=[_ph(1), _ph(1, True), _ph(2)], counts={"shares": 5, "at": C.iso(C.now_utc())}, **k)
+_sl = [_sh(1, 30), _sh(2, 40), _sh(3, 20, more=[{"id": "x"}]), _sh(4, 60), _sh(5, 10, has_video=True)]
+check("posts short of photos are opened again, newest first", [CL.look_back(_sl, t)["pg"]["url"][-1] for t in (2, 3)] == ["1", "2"], str([CL.look_back(_sl, t) for t in range(4)]))
+check("one with all its photos is left alone", CL.look_back(_sl[2:], 1) == {})
+check("old numbers still get a turn", CL.look_back(_li + [dict(_sl[0])], 4)["pg"]["url"] != _sl[0]["url"] and CL.look_back(_li + [dict(_sl[0])], 1)["pg"]["url"] == _sl[0]["url"])
 _sv = (C.fetch_fb_public_html, C.fetch_fb_post_page, C.fetch_with_browser, C.RECENT_PATH, C.time.sleep); C.time.sleep = lambda *_: None
 C.RECENT_PATH = Path(tempfile.mkdtemp()) / "r.json"
 def _st2(n, mins): return _story(n, f"Post number {n} with words enough", mins, n - 2000)
