@@ -75,6 +75,13 @@ def ordinary(p):
     return any(k in (p.get("url") or "") for k in ("/posts/", "permalink.php"))
 
 
+def lacks_photos(p):
+    """Several photos listed, one stored: saved before the feed kept them all."""
+    ids = {m.group(0) for u in p.get("images") or []
+           for m in [re.search(r"\d{6,}_\d{6,}_\d{6,}", str(u).split("?")[0])] if m}
+    return len(ids) > 1 and not p.get("more") and not p.get("has_video")
+
+
 def look_back(items, turn, now=None):
     """For each page, one post from the last day whose numbers have gone old.
 
@@ -83,11 +90,17 @@ def look_back(items, turn, now=None):
     first, more so when they were being shared, when they are recent, and most
     of all when they were dropped soon after going up. The turn moves down the
     first three, so that one that no longer opens cannot hold up the others.
+
+    Posts still short of photos go before all of these, three turns in four.
     """
-    now, waiting = now or time.time(), {}
+    now, waiting, short = now or time.time(), {}, {}
     for p in items:
         age, read = minutes_since(p.get("published"), now), minutes_since((p.get("counts") or {}).get("at"), now)
-        if not ordinary(p) or not p.get("published_exact") or age is None or not 30 < age < 24 * 60:
+        if not ordinary(p) or not p.get("published_exact") or age is None or not 30 < age < 47 * 60:
+            continue
+        if lacks_photos(p):
+            short.setdefault(p["handle"].lower(), []).append((-age, p["url"], p["published"]))
+        if age >= 24 * 60:
             continue
         read = age if read is None else read
         if read > 45:
@@ -95,6 +108,10 @@ def look_back(items, turn, now=None):
             score *= (1 - age / (24 * 60)) * (4 if age - read < 90 else 1)
             waiting.setdefault(p["handle"].lower(), []).append((score, p["url"], p["published"]))
     out = {}
+    if turn % 4:
+        waiting.update(short)
+    else:
+        waiting = {**short, **waiting}
     for handle, rows in waiting.items():
         rows.sort(reverse=True)
         _, url, published = rows[turn % min(3, len(rows))]
