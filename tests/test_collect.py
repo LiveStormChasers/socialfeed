@@ -1235,9 +1235,43 @@ _l = [_sm(1)]; C.download_previews(_l, _FB(up=False), {})
 check("a failed fetch never loses the picture we have", _l[0]["preview"] == "media/old1.bin")
 _sharp = dict(_sm(1), id="s2", preview="media/new.bin", size=[900, 1125], full="media/big.bin", hd=1)
 _m, _ = C.merge([_sm(1)], [dict(_sharp)], {})
-check("the sharp picture replaces the small one in the feed", len(_m) == 1 and [_m[0].get(k) for k in C.PICTURE] == ["media/new.bin", [900, 1125], "media/big.bin", 1], str(_m))
+check("the sharp picture replaces the small one in the feed", len(_m) == 1 and [_m[0].get(k) for k in C.PICTURE[:4]] == ["media/new.bin", [900, 1125], "media/big.bin", 1], str(_m))
 _m, _ = C.merge([dict(_sharp)], [dict(_sm(1), id="s2", preview="")], {})
 check("and stays when the post is read again", _m[0]["full"] == "media/big.bin" and _m[0]["hd"] == 1)
+
+# ---- every photo of a post ----
+def _ph(i, big=False): return _u.replace("1_2_3", f"70000{i}_800000{i}_900000{i}").replace("s640x640", "s1638x2048" if big else "s640x640")
+def _album(n, ids, total=None, mins=5):
+    st = {"post_id": str(n), "creation_time": int((C.now_utc() - timedelta(minutes=mins)).timestamp()), "actors": [{"id": "9"}],
+          "wwwURL": f"https://www.facebook.com/testpage/posts/pfbid0album{n}", "message": {"text": f"album {n}"}, "comet_sections": {}}
+    st["attachments"] = [{"styles": {"attachment": {"all_subattachments": {"count": total or len(ids), "nodes": [
+        {"media": {"image": {"uri": _ph(i)}, "viewer_image": {"uri": _ph(i, True)}}} for i in ids]}}}}]
+    return C.normalise_fb_post(*next(iter(C.harvest_fb_posts([st]).items())), "testpage", "T")
+_al = _album(1, [1, 2, 3, 4])
+check("four photos are four, in order, each once", [C.facebook_media_id([u])[:6] for u in _al["images"]] == ["700001", "700002", "700003", "700004"] and "photos" not in _al, str(_al["images"]))
+check("a bigger album says how many there are", _album(2, [1, 2, 3, 4, 5], 23)["photos"] == 23)
+_s = _FB(); C.download_previews([_al], _s, {})
+check("all are stored, one fetch each", len(_al["more"]) == 3 and len(_s.asked) == 4 and all(m["preview"] and m["size"] for m in _al["more"]))
+check("none is thrown away", len(C.stored_names([_al])) == 8)
+_m, _ = C.merge([], [dict(_al)], {})
+def _again(old, new):
+    C.take_picture(new, old); s_ = _FB(); C.download_previews([new], s_, {}); out, _ = C.merge([dict(old)], [new], {}); return out[0], len(s_.asked)
+_x, _n3 = _again(_m[0], _album(1, [1, 2, 3, 4]))
+check("next run fetches none again", _n3 == 0 and _x["more"] == _al["more"])
+_x, _n3 = _again(_m[0], _album(1, [1, 2, 4]))
+check("a photo taken off the post goes", _n3 == 0 and [m["id"][:6] for m in _x["more"]] == ["700002", "700004"], str(_x["more"]))
+_x, _n3 = _again(_m[0], _album(1, [1, 2, 3, 4, 5]))
+check("a photo added later comes in", _n3 == 1 and len(_x["more"]) == 4)
+_scr = _album(1, [1]); _scr.pop("sure")
+_x, _n3 = _again(_m[0], _scr)
+check("a screen read that saw one photo loses none", _n3 == 0 and len(_x["more"]) == 3)
+_was = {k: v for k, v in _m[0].items() if k != "more"}; _was["images"] = [_ph(1), _ph(1, True), _ph(2), _ph(2, True)]
+_x, _n3 = _again(_was, _album(1, [1, 2, 3, 4]))
+check("a post saved with one photo gets the rest", _n3 == 3 and len(_x["more"]) == 3 and _x["preview"] == _was["preview"])
+_two = [_album(5, [1, 2, 3], mins=1), _album(6, [4, 5, 6], mins=9)]; C.download_previews(_two, _FB(), {"more_per_run": 3})
+check("a few at a time, newest first", [len(p.get("more") or []) for p in _two] == [2, 1])
+_one = _album(7, [8]); C.download_previews([_one], _FB(), {})
+check("one photo stays one", "more" not in _one)
 C.MEDIA_DIR = _md
 
 # ---- one post's page brings the last ten ----
